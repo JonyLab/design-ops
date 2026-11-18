@@ -1,6 +1,6 @@
-# bot · 设计预审 Slack 机器人
+# bot · 设计预审机器人（Slack / 飞书）
 
-「设计助手」（Design Desk）Slack 机器人，原名「设计预审」（Socket Mode，本机 launchd 常驻）。设计日常只点三次：**开始出稿 → 发给产品 → 快审通过**。
+「设计助手」（Design Desk）机器人，本机 launchd 常驻。聊天平台可选 Slack（Socket Mode）或飞书（长连接），都不需要公网地址；下文写「Slack」的地方用飞书时同理，弹框在飞书里是表单卡片。代码结构见文末「适配层」。设计日常只点三次：**开始出稿 → 发给产品 → 快审通过**。
 
 ## 消息和按钮（2026-11-17 已实现）
 
@@ -86,3 +86,15 @@ prd-review-shadow（每 30 分钟）──写 outbox/review-*.json──▶ 机�
 Token 存在钥匙串：`prd-review-bot-token`（xoxb-）、`prd-review-app-token`（xapp-）。权限只有 `chat:write`、`im:write`、`users:read`、`users:read.email`、`files:write`（截图用 files:write 上传）。
 常驻：改完代码跑 `bunx tsc --noEmit`，再跑 `../scripts/deploy-bot.sh`，它把 bot 拷到 `~/Library/Application Support/prd-review-bot` 并重载 launchd 服务。
 日志：`~/Library/Logs/prd-review-bot.log`。本地调试可直接 `./run.sh`（先 `launchctl unload ~/Library/LaunchAgents/local.design-ops.prd-review-bot.plist`，避免两个进程同时连）。Slack App 配置见 `slack-manifest.json`。
+
+## 适配层
+
+和外部平台打交道的地方都收在几个可替换的模块里，流程代码（`index.ts`、`board.ts`）不直接调任何平台：
+
+| 模块 | 管什么 | 现有实现 | 选哪个 |
+| --- | --- | --- | --- |
+| `src/chat/` | 发消息、按钮、表单、找人、传截图 | `slack.ts`、`feishu.ts` | `CHAT=slack` / `feishu` |
+| `src/ledger.ts` | 台账（每条需求一行的汇总表） | 飞书多维表格（lark-cli）、不写 | `LEDGER=feishu-base` / `none` |
+| `src/meegle.ts` + `prompts/meegle-writeback.md` | 往后排时回写需求排期 | Meegle、不回写 | `TRACKER=meegle` / `none` |
+
+消息和表单先描述成和平台无关的结构（`src/chat/model.ts`），`ui.ts` 只产出这种结构，适配器各自画成 Slack Block Kit 或飞书卡片（JSON 2.0）。接新平台的步骤见仓库根目录的 `docs/adapters.md`。

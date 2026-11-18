@@ -5,6 +5,7 @@ import { mkdirSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { childEnv } from "./runner";
 import { BASE } from "./store";
 
 const HOME = homedir();
@@ -41,7 +42,7 @@ export function kickMeegle() {
   child = spawn(CLAUDE, ["-p", body, "--permission-mode", "auto", "--add-dir", BASE], {
     cwd: BASE,
     stdio: ["ignore", log, log],
-    env: process.env,
+    env: childEnv(),
     detached: true,
   });
   child.unref();

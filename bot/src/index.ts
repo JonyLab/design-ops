@@ -1,15 +1,15 @@
-// 设计预审 Slack 机器人（Socket Mode，不需要公网地址）。
+// 设计预审机器人（Slack 或飞书，见 chat/；都用长连接，不需要公网地址）。
 // 预审结果 → 私信设计（开始出稿 / 发给产品 / 预审详情 / ⋯）→ 产品逐条答复 → 按答复出稿 / 再问一句
 // 出稿任务写进 draft-jobs/，由 Claude 应用的定时任务 ai-draft-runner 领取执行，结果写回 draft-results/。
-import { App, type BlockAction, type ButtonAction, type OverflowAction, type ViewSubmitAction } from "@slack/bolt";
-import type { KnownBlock } from "@slack/types";
+import { chat, list, str, type Block, type Submission } from "./chat";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
   BASE, DESIGN_REPO, DRAFT_ROOT, JOBS, JOBS_DONE, JOBS_RUNNING, OUTBOX, OUTBOX_DONE, REPLIES, RESULTS, RESULTS_DONE,
-  flushPatches, isTest, ledgerUpdate, meegleUrl, loadState, logEvent, now, patchShadow, readShadow, saveState, stamp, trunc, writeJsonAtomic,
+  flushPatches, isTest, meegleUrl, TRACKER, loadState, logEvent, now, patchShadow, readShadow, saveState, stamp, trunc, writeJsonAtomic,
 } from "./store";
 import { startBoard } from "./board";
+import { ledgerUpdate } from "./ledger";
 import { MEEGLE_OPS, MEEGLE_RESULTS, MEEGLE_RESULTS_DONE, kickMeegle } from "./meegle";
 import { kickReview, kickRunner, watchJobs } from "./runner";
 import type { Answer, DraftEntry, MeegleOp, MeegleOpResult, Question, DraftJob, DraftResult, MsgRef, ReqEntry, Request, Review, ReviewEntry, State } from "./types";
@@ -19,11 +19,9 @@ import {
 } from "./ui";
 
 const DESIGNER_EMAIL = process.env.DESIGNER_EMAIL ?? "";
-if (!DESIGNER_EMAIL) throw new Error("缺少 DESIGNER_EMAIL：设计师的 Slack 邮箱，见 config.example.env");
+if (!DESIGNER_EMAIL) throw new Error("缺少 DESIGNER_EMAIL：设计师在聊天工具里的邮箱，见 config.example.env");
 const POLL_MS = 30_000;
 
-const app = new App({ token: process.env.SLACK_BOT_TOKEN, appToken: process.env.SLACK_APP_TOKEN, socketMode: true });
-const client = app.client;
 
 // 所有改状态的操作串行执行，避免轮询和点击同时写 bot-state.json 互相覆盖
 let chain: Promise<unknown> = Promise.resolve();
@@ -43,31 +41,25 @@ function withState<T>(fn: (s: State) => Promise<T>): Promise<T> {
 let designerId: string | undefined;
 async function getDesigner(): Promise<string> {
   if (designerId) return designerId;
-  const r = await client.users.lookupByEmail({ email: DESIGNER_EMAIL });
-  designerId = r.user?.id;
+  designerId = (await chat.userByEmail(DESIGNER_EMAIL))?.id;
   if (!designerId) throw new Error(`找不到设计师账号：${DESIGNER_EMAIL}`);
   return designerId;
 }
 let dmChannel: string | undefined;
 async function getDm(): Promise<string> {
   if (dmChannel) return dmChannel;
-  const r = await client.conversations.open({ users: await getDesigner() });
-  dmChannel = r.channel?.id;
-  if (!dmChannel) throw new Error("打不开和设计的私信");
+  dmChannel = await chat.dm(await getDesigner());
   return dmChannel;
 }
 
-async function post(channel: string, text: string, blocks: KnownBlock[]): Promise<MsgRef> {
-  const m = await client.chat.postMessage({ channel, text, blocks, unfurl_links: false, unfurl_media: false });
-  return { channel: m.channel as string, ts: m.ts as string };
+async function post(to: string, text: string, blocks: Block[]): Promise<MsgRef> {
+  return chat.post(to, { text, blocks });
 }
-async function update(ref: MsgRef | undefined, text: string, blocks: KnownBlock[]) {
-  if (!ref) return;
-  await client.chat.update({ ...ref, text, blocks }).catch((err) => console.error("[update]", err?.data ?? err));
+async function update(ref: MsgRef | undefined, text: string, blocks: Block[]) {
+  if (ref) await chat.update(ref, { text, blocks });
 }
 async function reply(ref: MsgRef | undefined, text: string) {
-  if (!ref) return;
-  await client.chat.postMessage({ channel: ref.channel, thread_ts: ref.ts, text }).catch((err) => console.error("[reply]", err));
+  if (ref) await chat.reply(ref, text);
 }
 
 // ---- 查询 ----
@@ -123,8 +115,7 @@ async function sendToPm(s: State, e: ReqEntry) {
   try {
     let pmId = e.pm_user;
     if (!pmId) {
-      const u = await client.users.lookupByEmail({ email: e.req.pm_email });
-      pmId = u.user?.id;
+      pmId = (await chat.userByEmail(e.req.pm_email))?.id;
     }
     if (!pmId) throw new Error(`找不到 ${e.req.pm_email}`);
     e.pm_user = pmId;
@@ -285,7 +276,7 @@ async function queueShare(draftId: string, note?: string): Promise<string> {
     return "已排队，出稿助手 10 分钟内开始截图、做分享页，好了卡片上会出现「打开预览」";
   });
 }
-/** 补分享页任务的结果：把地址写回原来那次出稿，更新 Slack 消息 */
+/** 补分享页任务的结果：把地址写回原来那次出稿，更新聊天消息 */
 async function applyShareResult(s: State, r: DraftResult): Promise<boolean> {
   const sj = s.share_jobs?.[r.job_id];
   if (!sj) return false;
@@ -342,12 +333,8 @@ async function pollDrafts(s: State) {
     const ch = await getDm();
     const shots = (r.screenshots ?? []).filter((p) => existsSync(p)).slice(0, 4);
     if (shots.length) {
-      await client.files
-        .uploadV2({
-          channel_id: ch,
-          initial_comment: `${d.job.req_name} · 出稿截图`,
-          file_uploads: shots.map((p) => ({ file: p, filename: basename(p) })),
-        })
+      await chat
+        .uploadImages(ch, shots, `${d.job.req_name} · 出稿截图`)
         .then(() => (d.shots_uploaded = true))
         .catch((err) => console.error("[upload]", err?.data ?? err));
     }
@@ -355,7 +342,7 @@ async function pollDrafts(s: State) {
     if (shots.length && !d.shots_uploaded)
       await reply(
         d.result_msg,
-        `截图没能传到 Slack（机器人还没有 files:write 权限），在本机这个文件夹：\n\`${dirname(shots[0])}\``,
+        `截图没能传到${chat.name}（检查机器人的上传图片权限），在本机这个文件夹：\n\`${dirname(shots[0])}\``,
       );
     await update(d.status_msg, d.job.req_name, draftStatusBlocks(d));
     await refreshReview(s, d.job.work_item_id);
@@ -418,7 +405,7 @@ async function linkFromBoard(wid: string, input: LinkInput): Promise<string> {
     finished_at: new Date().toISOString(),
   });
   await poll();
-  return "已关联，Slack 里会收到「出稿完成」消息，快审通过、重出照常用";
+  return `已关联，${chat.name}里会收到「出稿完成」消息，快审通过、重出照常用`;
 }
 /** 手动关联、还在出的稿子出完了：写结果文件，后面和自动出稿一样 */
 async function linkDone(id: string, text?: string): Promise<string> {
@@ -455,7 +442,7 @@ async function postponeFromBoard(wid: string, input: PostponeInput): Promise<str
       it.pm_email ?? rv?.review.pm?.email ?? Object.values(s.requests).find((q) => q.req.work_item_id === wid)?.req.pm_email;
     const days = Math.max(0.5, Number(input.days) || 1);
     // 只有真实的 Meegle 需求（数字编号）才写 Meegle；测试数据不写
-    const wantMeegle = /^\d+$/.test(wid) && (input.meegleComment || input.meegleSchedule);
+    const wantMeegle = TRACKER === "meegle" && /^\d+$/.test(wid) && (input.meegleComment || input.meegleSchedule);
     const opId = `${wid}-${stamp()}`;
     if (wantMeegle) {
       const op: MeegleOp = {
@@ -486,8 +473,8 @@ async function postponeFromBoard(wid: string, input: PostponeInput): Promise<str
     logEvent({ type: "postponed", work_item_id: wid, req_name: name, from: input.from, to, start: input.start, end: input.end });
     await refreshReview(s, wid);
     return wantMeegle
-      ? `已往后排，台账改为暂停；Meegle 评论和排期正在写，好了 Slack 告诉你`
-      : `已往后排，台账改为暂停${/^\d+$/.test(wid) ? "（这次没写 Meegle）" : "（测试数据不写 Meegle）"}`;
+      ? `已往后排，台账改为暂停；Meegle 评论和排期正在写，好了${chat.name}里告诉你`
+      : `已往后排，台账改为暂停${TRACKER !== "meegle" ? "" : /^\d+$/.test(wid) ? "（这次没写 Meegle）" : "（测试数据不写 Meegle）"}`;
   });
   kickMeegle();
   return msg;
@@ -528,7 +515,7 @@ async function pollMeegle(s: State) {
     const url = meegleUrl(wid) ?? "";
     const parts = [r.comment && `评论${r.comment === "ok" ? "已发" : `没发上（${r.comment}）`}`, r.schedule && `设计排期${r.schedule === "ok" ? "已填" : `没填上（${r.schedule}）`}`].filter(Boolean).join("，");
     await post(await getDm(), `往后排 · Meegle ${r.status === "ok" ? "已写好" : "没写全"}`, [
-      { type: "section", text: { type: "mrkdwn", text: `*往后排 · ${r.status === "ok" ? "Meegle 已写好" : "⚠️ Meegle 没写全"}*\n${parts || r.error || ""}${url ? `\n<${url}|在 Meegle 里看>` : ""}` } },
+      { t: "md", text: `*往后排 · ${r.status === "ok" ? "Meegle 已写好" : "⚠️ Meegle 没写全"}*\n${parts || r.error || ""}${url ? `\n<${url}|在 Meegle 里看>` : ""}` },
     ]).catch((err) => console.error("[meegle] 私信失败", err));
   }
 }
@@ -544,24 +531,17 @@ async function poll() {
   kickRunner("定时检查");
 }
 
-// ---- 链接按钮也会发事件，只需确认收到 ----
-app.action(/^open_link/, async ({ ack }) => {
-  await ack();
-});
-
 // ---- 预审结果：开始出稿 ----
-app.action<BlockAction<ButtonAction>>("draft_start", async ({ ack, action, body }) => {
-  await ack();
+chat.onAction("draft_start", async (action) => {
   const s = loadState();
   const e = s.reviews![action.value ?? ""];
   if (!e) return;
   const answered = new Set(answersOf(s, e.review.work_item_id).keys());
-  await client.views.open({ trigger_id: body.trigger_id, view: draftModal(e, answered, { wid: e.review.work_item_id }) });
+  await chat.openForm(action, draftModal(e, answered, { wid: e.review.work_item_id }));
 });
 
 // ---- 产品答复后：按答复出稿 ----
-app.action<BlockAction<ButtonAction>>("draft_answers", async ({ ack, action, body }) => {
-  await ack();
+chat.onAction("draft_answers", async (action) => {
   const s = loadState();
   const r = s.requests[action.value ?? ""];
   if (!r) return;
@@ -572,31 +552,23 @@ app.action<BlockAction<ButtonAction>>("draft_answers", async ({ ack, action, bod
     return;
   }
   const answered = new Set(answersOf(s, wid).keys());
-  await client.views.open({ trigger_id: body.trigger_id, view: draftModal(e, answered, { wid, req: r.req.id }) });
+  await chat.openForm(action, draftModal(e, answered, { wid, req: r.req.id }));
 });
 
-app.view<ViewSubmitAction>("draft_submit", async ({ ack, view }) => {
-  const meta = JSON.parse(view.private_metadata) as { wid: string; req?: string };
-  const v = view.state.values;
-  const picked = new Set<number>();
-  const compare = new Set<number>();
-  for (const [bid, block] of Object.entries(v)) {
-    const sel = block.pick?.selected_options ?? [];
-    for (const o of sel) (bid === "compare" ? compare : picked).add(Number(o.value));
-  }
-  if (!picked.size) {
-    const first = Object.keys(v).find((k) => k.startsWith("pages")) ?? "pages0";
-    await ack({ response_action: "errors", errors: { [first]: "至少勾一页" } });
-    return;
-  }
-  await ack();
-  const note = v.note?.v?.value ?? undefined;
-  await withState(async (s) => {
-    if (s.reviews![meta.wid]) await announceJob(s, queueDraft(s, meta.wid, [...picked], compare, note));
-  });
+chat.onSubmit("draft_submit", {
+  validate: (sub) => (list(sub.values, "pages").length ? undefined : { pages: "至少勾一页" }),
+  run: async (sub) => {
+    const meta = JSON.parse(sub.meta) as { wid: string; req?: string };
+    const picked = list(sub.values, "pages").map(Number);
+    const compare = new Set(list(sub.values, "compare").map(Number));
+    const note = str(sub.values, "note");
+    await withState(async (s) => {
+      if (s.reviews![meta.wid]) await announceJob(s, queueDraft(s, meta.wid, picked, compare, note));
+    });
+  },
 });
 
-// ---- 出稿：Slack 弹框和看板「一键出稿」共用 ----
+// ---- 出稿：聊天里的表单和看板「一键出稿」共用 ----
 function queueDraft(s: State, wid: string, picked: number[], compare: Set<number>, note?: string): DraftEntry {
   const r = s.reviews![wid].review;
   const answers = [...answersOf(s, wid)].map(([short, answer]) => ({ short, answer }));
@@ -622,7 +594,7 @@ function queueDraft(s: State, wid: string, picked: number[], compare: Set<number
   return queueJob(s, job);
 }
 /**
- * 默认勾选，和 Slack 弹框一致：能出的页都出，「不介入」页不出（研发可自己出），深度介入页出 2～3 版对比，被没答的 P0 卡住的不出。
+ * 默认勾选，和聊天里的出稿表单一致：能出的页都出，「不介入」页不出（研发可自己出），深度介入页出 2～3 版对比，被没答的 P0 卡住的不出。
  * 之前出过稿、这次有产品答复解锁的页面，只出解锁的这些。
  */
 function defaultPlan(s: State, wid: string) {
@@ -657,7 +629,7 @@ async function oneClickDraft(wid: string, note?: string): Promise<string> {
       const how = r === "queued" ? "定时预审正在跑，这一轮跑完就会重跑这条" : kickReview(wid);
       return `已安排重新预审（${how}），预审结果一到就按默认勾选自动出稿`;
     }
-    if (!plan.pick.length) throw new Error("现在没有默认要出的页面，去 Slack 里自己勾选");
+    if (!plan.pick.length) throw new Error(`现在没有默认要出的页面，去${chat.name}里自己勾选`);
     const d = queueDraft(s, wid, plan.pick.map((x) => x.i), plan.compare, note);
     await announceJob(s, d);
     return `已排队出稿 ${d.job.pages.length} 页，出稿助手 10 分钟内领取`;
@@ -679,7 +651,7 @@ async function autoDraftOnReview(s: State, wid: string) {
   await reply(where, `你在看板上点过「一键出稿」，已按默认勾选自动出稿 ${d.job.pages.length} 页。`);
 }
 
-// ---- 下面这些操作 Slack 按钮和本机看板共用，返回一句给人看的结果 ----
+// ---- 下面这些操作 聊天按钮和本机看板共用，返回一句给人看的结果 ----
 async function cancelDraft(id: string): Promise<string> {
   return withState(async (s) => {
     const d = s.drafts![id];
@@ -725,8 +697,7 @@ async function retryDraft(id: string): Promise<string> {
   });
 }
 
-app.action<BlockAction<ButtonAction>>("draft_cancel", async ({ ack, action }) => {
-  await ack();
+chat.onAction("draft_cancel", async (action) => {
   await cancelDraft(action.value ?? "");
 });
 
@@ -752,73 +723,70 @@ async function approve(id: string, stage: "待过稿" | "已完成"): Promise<st
     return stage === "已完成" ? "快审通过，已标记完成" : "快审通过，台账改为待过稿";
   });
 }
-app.action<BlockAction<ButtonAction>>("draft_approve", async ({ ack, action }) => {
-  await ack();
+chat.onAction("draft_approve", async (action) => {
   await approve(action.value ?? "", "待过稿");
 });
-app.action<BlockAction<OverflowAction>>("draft_more", async ({ ack, action, body }) => {
-  await ack();
-  const [cmd, id] = action.selected_option.value.split("|");
+chat.onAction("draft_more", async (action) => {
+  const [cmd, id] = action.value.split("|");
   if (cmd === "approve_done") await approve(id, "已完成");
   if (cmd === "tweak") {
     const d = loadState().drafts![id];
-    if (d?.result) await client.views.open({ trigger_id: body.trigger_id, view: tweakModal(d) });
+    if (d?.result) await chat.openForm(action, tweakModal(d));
   }
   if (cmd === "local") {
     const d = loadState().drafts![id];
-    if (d?.result) await client.views.open({ trigger_id: body.trigger_id, view: previewModal(d) });
+    if (d?.result) await chat.openForm(action, previewModal(d));
   }
   if (cmd === "reshare") await queueShare(id).catch((err) => console.error("[reshare]", err));
 });
-app.action<BlockAction<ButtonAction>>("draft_redo", async ({ ack, action, body }) => {
-  await ack();
-  await client.views.open({ trigger_id: body.trigger_id, view: redoModal(action.value ?? "") });
+chat.onAction("draft_redo", async (action) => {
+  await chat.openForm(action, redoModal(action.value ?? ""));
 });
-app.view<ViewSubmitAction>("redo_submit", async ({ ack, view }) => {
-  await ack();
-  await redoDraft(view.private_metadata, view.state.values.fb?.v?.value ?? "");
+chat.onSubmit("redo_submit", {
+  validate: (sub) => (str(sub.values, "fb") ? undefined : { fb: "写一句哪里不对" }),
+  run: async (sub) => {
+    await redoDraft(sub.meta, str(sub.values, "fb") ?? "");
+  },
 });
-app.action<BlockAction<ButtonAction>>("draft_preview", async ({ ack, action, body }) => {
-  await ack();
+chat.onAction("draft_preview", async (action) => {
   const d = loadState().drafts![action.value ?? ""];
-  if (d?.result) await client.views.open({ trigger_id: body.trigger_id, view: previewModal(d) });
+  if (d?.result) await chat.openForm(action, previewModal(d));
 });
-app.action<BlockAction<ButtonAction>>("draft_retry", async ({ ack, action }) => {
-  await ack();
+chat.onAction("draft_retry", async (action) => {
   await retryDraft(action.value ?? "");
 });
 
 // ---- 预审结果：发给产品（先预览，可删改）----
-app.action<BlockAction<ButtonAction>>(/^(send_pm|approve)$/, async ({ ack, action, body }) => {
-  await ack();
+chat.onAction(/^(send_pm|approve)$/, async (action) => {
   const e = loadState().requests[action.value ?? ""];
   if (!e || e.status !== "awaiting_designer") return;
-  await client.views.open({ trigger_id: body.trigger_id, view: sendPmModal(e.req) });
+  await chat.openForm(action, sendPmModal(e.req));
 });
-app.view<ViewSubmitAction>("send_pm_submit", async ({ ack, view }) => {
-  const v = view.state.values;
-  const s0 = loadState();
-  const e0 = s0.requests[view.private_metadata];
-  if (!e0) return ack();
-  const questions = e0.req.questions
+/** 发给产品前预览表单里改过的问题；清空问题文字的条目不问 */
+function editedQuestions(sub: Submission): Question[] {
+  const e0 = loadState().requests[sub.meta];
+  if (!e0) return [];
+  return e0.req.questions
     .map((q, i) => {
-      const text = v[`q${i}`]?.v?.value?.trim();
-      const opts = (v[`o${i}`]?.v?.value ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
+      const text = str(sub.values, `q${i}`)?.trim();
+      const opts = (str(sub.values, `o${i}`) ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
       return text ? { short: q.short, question: text, ...(opts.length ? { options: opts } : {}) } : null;
     })
     .filter((q): q is NonNullable<typeof q> => q !== null);
-  if (!questions.length) {
-    await ack({ response_action: "errors", errors: { q0: "至少留一条问题；一条都不想问就在「⋯」里选「这次不发给产品」" } });
-    return;
-  }
-  await ack();
-  await withState(async (s) => {
-    const e = s.requests[view.private_metadata];
-    if (!e || e.status !== "awaiting_designer") return;
-    e.req.questions = questions;
-    e.req.title = e.req.title.replace(/有 \d+ 处/, `有 ${questions.length} 处`);
-    await sendToPm(s, e);
-  });
+}
+chat.onSubmit("send_pm_submit", {
+  validate: (sub) =>
+    editedQuestions(sub).length ? undefined : { q0: "至少留一条问题；一条都不想问就在「⋯」里选「这次不发给产品」" },
+  run: async (sub) => {
+    const questions = editedQuestions(sub);
+    await withState(async (s) => {
+      const e = s.requests[sub.meta];
+      if (!e || e.status !== "awaiting_designer") return;
+      e.req.questions = questions;
+      e.req.title = e.req.title.replace(/有 \d+ 处/, `有 ${questions.length} 处`);
+      await sendToPm(s, e);
+    });
+  },
 });
 async function decline(id: string) {
   await withState(async (s) => {
@@ -828,15 +796,13 @@ async function decline(id: string) {
     await refreshDesignerView(s, e);
   });
 }
-app.action<BlockAction<ButtonAction>>("decline", async ({ ack, action }) => {
-  await ack();
+chat.onAction("decline", async (action) => {
   await decline(action.value ?? "");
 });
 
 // ---- 预审结果「⋯」：重新预审 / 不需要设计 / 不再提醒 / 这次不发 ----
-app.action<BlockAction<OverflowAction>>("review_more", async ({ ack, action }) => {
-  await ack();
-  const [cmd, arg] = action.selected_option.value.split("|");
+chat.onAction("review_more", async (action) => {
+  const [cmd, arg] = action.value.split("|");
   if (cmd === "decline") return decline(arg);
   await reviewCommand(cmd, arg);
 });
@@ -887,8 +853,7 @@ async function reviewCommand(cmd: string, wid: string): Promise<string> {
 
 // ---- 催一下：只从看板发起，设计看过、改过话术才发 ----
 async function permalink(ref: MsgRef): Promise<string | undefined> {
-  const r = await client.chat.getPermalink({ channel: ref.channel, message_ts: ref.ts });
-  return r.permalink;
+  return chat.permalink(ref);
 }
 const dayOf = (t?: unknown) => {
   const m = typeof t === "string" ? t.match(/\d{4}[-/](\d{1,2})[-/](\d{1,2})/) : null;
@@ -910,19 +875,19 @@ async function nudgeTarget(s: State, wid: string): Promise<{ pmId?: string; pmNa
     .filter((r) => r.req.work_item_id === wid && r.status === "sent_to_pm" && (isTest(wid) || !isTest(r.req.id)))
     .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
   if (q) {
-    const pmId = q.pm_user ?? (await client.users.lookupByEmail({ email: q.req.pm_email })).user?.id;
+    const pmId = q.pm_user ?? (await chat.userByEmail(q.req.pm_email))?.id;
     const link = q.pm_msg ? await permalink(q.pm_msg).catch(() => undefined) : undefined;
     const where = link ? `答复入口在这条消息里，点「逐条回复」就行：${link}` : q.req.doc_url ? `问题和选项在这份文档：${q.req.doc_url}` : "";
     return { pmId, pmName: q.req.pm_name, text: nudgeText(q.req.pm_name, q.sent_at, q.req.req_name, q.req.questions.map((x) => x.short), where) };
   }
   const it = readShadow()?.items[wid] as Record<string, any> | undefined;
   if (!it?.pm_email) throw new Error("这条需求没有记录产品是谁");
-  const u = await client.users.lookupByEmail({ email: String(it.pm_email) });
+  const u = await chat.userByEmail(String(it.pm_email));
   // 「张三 (Zhang San)」这种只取前面的称呼
-  const name = (u.user?.profile?.display_name || u.user?.real_name || String(it.pm_email).split("@")[0]).replace(/\s*[（(].*$/, "");
+  const name = (u?.name || String(it.pm_email).split("@")[0]).replace(/\s*[（(].*$/, "");
   const shorts: string[] = it.pm_p0_requested ?? it.p0 ?? [];
   const where = it.pm_doc_url ? `问题和选项都在这份文档里，直接在文档里回复就行：${it.pm_doc_url}` : "";
-  return { pmId: u.user?.id, pmName: name, text: nudgeText(name, it.pm_requested_at, String(it.name ?? wid), shorts, where) };
+  return { pmId: u?.id, pmName: name, text: nudgeText(name, it.pm_requested_at, String(it.name ?? wid), shorts, where) };
 }
 // ---- 重新发给产品：机器人上线前用旧工作流发的问题，产品只收到文档链接、没有答复表单 ----
 /** 从产品版文档（pm-doc-<id>.xml）的 P0 表里取「要定什么」和「为什么要先定」 */
@@ -944,9 +909,9 @@ async function resendTarget(wid: string) {
   if (!it?.pm_email) throw new Error("这条需求没有记录产品是谁");
   const shorts: string[] = (Array.isArray(it.p0) && it.p0.length ? it.p0 : it.pm_p0_requested) ?? [];
   if (!shorts.length) throw new Error("这条需求现在没有要问产品的 P0");
-  const u = await client.users.lookupByEmail({ email: String(it.pm_email) });
-  const name = (u.user?.profile?.display_name || u.user?.real_name || String(it.pm_email).split("@")[0]).replace(/\s*[（(].*$/, "");
-  return { it, shorts, name, pmId: u.user?.id };
+  const u = await chat.userByEmail(String(it.pm_email));
+  const name = (u?.name || String(it.pm_email).split("@")[0]).replace(/\s*[（(].*$/, "");
+  return { it, shorts, name, pmId: u?.id };
 }
 /** 可编辑的草稿：每段一个问题；【】里是 P0 标题（对台账用），「- 」开头的行是选项 */
 async function resendPreview(wid: string): Promise<{ to: string; text: string }> {
@@ -1004,40 +969,38 @@ async function resendToPm(wid: string, text: string): Promise<string> {
     const e: ReqEntry = { req, status: "awaiting_designer", origin: "legacy", ...(pmId ? { pm_user: pmId } : {}) };
     s.requests[req.id] = e;
     await sendToPm(s, e);
-    if (e.status !== "sent_to_pm") throw new Error(`没发出去，Slack 私信里有报错，可以点「重试」`);
+    if (e.status !== "sent_to_pm") throw new Error(`没发出去，${chat.name}私信里有报错，可以点「重试」`);
     return `已发给 ${name}，产品点「逐条回复」就能答，答复会自动回填`;
   });
 }
 async function nudge(wid: string, text: string): Promise<string> {
   return withState(async (s) => {
     const t = await nudgeTarget(s, wid);
-    if (!t.pmId) throw new Error(`Slack 上找不到 ${t.pmName}`);
-    await client.chat.postMessage({ channel: t.pmId, text, unfurl_links: false, unfurl_media: false });
+    if (!t.pmId) throw new Error(`${chat.name}上找不到 ${t.pmName}`);
+    await chat.sendText(t.pmId, text);
     (s.nudges ??= {})[wid] = [...(s.nudges[wid] ?? []), { at: new Date().toISOString(), to: t.pmName }];
     return `已私信 ${t.pmName}`;
   });
 }
 
 // ---- 产品点「逐条回复」→ 按问题生成的表单 ----
-app.action<BlockAction<ButtonAction>>("reply", async ({ ack, action, body }) => {
-  await ack();
+chat.onAction("reply", async (action) => {
   const e = loadState().requests[action.value ?? ""];
   if (!e) return;
-  await client.views.open({ trigger_id: body.trigger_id, view: replyModal(e) });
+  await chat.openForm(action, replyModal(e));
 });
 
-app.view<ViewSubmitAction>("reply_submit", async ({ ack, view, body }) => {
-  await ack();
+chat.onSubmit("reply_submit", { run: async (sub) => {
   await withState(async (s) => {
-    const e = s.requests[view.private_metadata];
+    const e = s.requests[sub.meta];
     if (!e) return;
-    const v = view.state.values;
+    const v = sub.values;
     const answers: Answer[] = e.req.questions.map((q, i) => {
-      const choice = v[`q${i}`]?.choice?.selected_option?.value ?? undefined;
-      const note = (q.options?.length ? v[`q${i}_note`]?.note?.value : v[`q${i}`]?.note?.value) ?? undefined;
+      const choice = q.options?.length ? str(v, `q${i}`) : undefined;
+      const note = q.options?.length ? str(v, `q${i}_note`) : str(v, `q${i}`);
       return { short: q.short, question: q.question, ...(choice ? { choice } : {}), ...(note ? { note } : {}) };
     });
-    const other = v.other?.note?.value ?? undefined;
+    const other = str(v, "other");
     e.answers = answers;
     e.other = other ?? undefined;
     e.status = "answered";
@@ -1052,7 +1015,7 @@ app.view<ViewSubmitAction>("reply_submit", async ({ ack, view, body }) => {
           work_item_id: e.req.work_item_id,
           req_name: e.req.req_name,
           pm_name: e.req.pm_name,
-          answered_by: body.user.id,
+          answered_by: sub.user,
           answered_at: new Date().toISOString(),
           doc_url: e.req.doc_url,
           ...(e.origin === "followup" ? { followup_of: e.parent_id } : {}),
@@ -1070,21 +1033,21 @@ app.view<ViewSubmitAction>("reply_submit", async ({ ack, view, body }) => {
     if (e.answer_msg) await update(e.answer_msg, `${e.req.pm_name} 答复了 ${e.req.req_name}`, answerBlocks(e, false));
     e.answer_msg = await post(await getDm(), `${e.req.pm_name} 答复了 ${e.req.req_name}`, answerBlocks(e));
   });
-});
+} });
 
 // ---- 产品答复后：再问一句（设计写好问题、点发送才发）----
-app.action<BlockAction<ButtonAction>>("followup", async ({ ack, action, body }) => {
-  await ack();
+chat.onAction("followup", async (action) => {
   const e = loadState().requests[action.value ?? ""];
-  if (e) await client.views.open({ trigger_id: body.trigger_id, view: followupModal(e.req) });
+  if (e) await chat.openForm(action, followupModal(e.req));
 });
-app.view<ViewSubmitAction>("followup_submit", async ({ ack, view }) => {
-  await ack();
-  const q = view.state.values.q?.v?.value?.trim() ?? "";
-  const opts = (view.state.values.o?.v?.value ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
+chat.onSubmit("followup_submit", {
+  validate: (sub) => (str(sub.values, "q") ? undefined : { q: "写一个问题" }),
+  run: async (sub) => {
+  const q = str(sub.values, "q")?.trim() ?? "";
+  const opts = (str(sub.values, "o") ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
   if (!q) return;
   await withState(async (s) => {
-    const parent = s.requests[view.private_metadata];
+    const parent = s.requests[sub.meta];
     if (!parent) return;
     const n = Object.values(s.requests).filter((r) => r.parent_id === parent.req.id).length + 1;
     const req: Request = {
@@ -1097,11 +1060,11 @@ app.view<ViewSubmitAction>("followup_submit", async ({ ack, view }) => {
     s.requests[req.id] = e;
     await sendToPm(s, e);
   });
+  },
 });
 
 // ---- 运行异常：重试 ----
-app.action<BlockAction<ButtonAction>>("retry", async ({ ack, action }) => {
-  await ack();
+chat.onAction("retry", async (action) => {
   await withState(async (s) => {
     const err = s.errors![action.value ?? ""];
     if (!err || err.done) return;
@@ -1128,7 +1091,7 @@ app.action<BlockAction<ButtonAction>>("retry", async ({ ack, action }) => {
   });
 });
 
-await app.start();
+await chat.start();
 watchJobs();
 startBoard({
   permalink,

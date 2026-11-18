@@ -1,6 +1,5 @@
-// 文件读写：机器人状态、定时任务的 state.json、台账（lark-cli）、周报事件。
+// 文件读写：机器人状态、定时任务的 state.json、周报事件。台账在 ledger.ts。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { State } from "./types";
@@ -22,10 +21,12 @@ export const EVENTS = join(BASE, "events.jsonl");
 export const DESIGN_REPO = process.env.DESIGN_REPO ?? join(homedir(), "Projects/design-system");
 /** 出稿 worktree 放在设计系统仓库旁边，不放 /tmp（会被清掉） */
 export const DRAFT_ROOT = process.env.DRAFT_ROOT ?? dirname(DESIGN_REPO);
-/** Meegle 需求链接模板，{id} 换成需求编号，例如 https://project.feishu.cn/<空间>/story/detail/{id} */
-const MEEGLE_STORY_URL = process.env.MEEGLE_STORY_URL ?? "";
+/** 需求从哪来：meegle（默认，飞书项目）或 none（只靠手动加需求；往后排时不回写排期） */
+export const TRACKER = (process.env.TRACKER ?? "meegle").toLowerCase();
+/** 需求链接模板，{id} 换成需求编号，例如 https://project.feishu.cn/<空间>/story/detail/{id} */
+const TRACKER_STORY_URL = process.env.TRACKER_STORY_URL ?? process.env.MEEGLE_STORY_URL ?? "";
 export function meegleUrl(id: string): string | undefined {
-  return MEEGLE_STORY_URL && /^\d+$/.test(id) ? MEEGLE_STORY_URL.replace("{id}", id) : undefined;
+  return TRACKER_STORY_URL && /^\d+$/.test(id) ? TRACKER_STORY_URL.replace("{id}", id) : undefined;
 }
 
 for (const d of [OUTBOX, OUTBOX_DONE, REPLIES, JOBS, JOBS_RUNNING, JOBS_DONE, RESULTS, RESULTS_DONE]) mkdirSync(d, { recursive: true });
@@ -99,25 +100,3 @@ export function logEvent(e: Record<string, unknown>) {
   appendFileSync(EVENTS, `${JSON.stringify({ at: new Date().toISOString(), ...e })}\n`);
 }
 
-// ---- 台账（飞书多维表格），写法同定时任务第 5.5 步 ----
-export async function ledgerUpdate(work_item_id: string, fields: Record<string, unknown>, fallbackRecord?: string) {
-  const shadow = readShadow();
-  const ledger = shadow?.ledger;
-  const record = (shadow?.items[work_item_id]?.ledger_record_id as string | undefined) ?? fallbackRecord;
-  if (!ledger || !record) return `台账没有这条需求的行，未同步`;
-  const args = [
-    "base", "+record-upsert", "--as", "user",
-    "--base-token", ledger.base_token, "--table-id", ledger.table,
-    "--record-id", record, "--json", JSON.stringify(fields),
-  ];
-  const { out, err, code } = await new Promise<{ out: string; err: string; code: number }>((resolve) =>
-    execFile("lark-cli", args, { timeout: 60_000 }, (e, stdout, stderr) =>
-      resolve({ out: String(stdout), err: String(stderr), code: e ? 1 : 0 }),
-    ),
-  );
-  if (code !== 0 || /"ok"\s*:\s*false|"code"\s*:\s*[1-9]/.test(out)) {
-    console.error(`[ledger] ${work_item_id} 写入失败`, out.slice(0, 500), err.slice(0, 500));
-    throw new Error(`台账写入失败：${(err || out).slice(0, 200)}`);
-  }
-  return "ok";
-}

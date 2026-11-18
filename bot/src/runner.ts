@@ -20,10 +20,10 @@ const DESIGN_OPS_DIR = process.env.DESIGN_OPS_DIR ?? join(PROJECTS, "design-ops"
 const LOG = join(HOME, "Library/Logs/prd-review-runner.log");
 const MAX = Number(process.env.DRAFT_PARALLEL ?? 3);
 const SPAWN = process.env.DRAFT_SPAWN === "1";
-/** 给子进程的环境：去掉 Slack token，出稿 / 预审的 Claude 用不到，也不该看到 */
-function childEnv(): NodeJS.ProcessEnv {
+/** 给子进程的环境：去掉聊天平台的 token 和密钥，出稿 / 预审的 Claude 用不到，也不该看到 */
+export function childEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
-  for (const k of Object.keys(env)) if (/^SLACK_|TOKEN|SECRET/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^(SLACK|FEISHU)_|TOKEN|SECRET/i.test(k)) delete env[k];
   return env;
 }
 

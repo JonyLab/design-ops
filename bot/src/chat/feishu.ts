@@ -1,0 +1,206 @@
+// 飞书适配器：企业自建应用的机器人，用长连接收卡片回调，不需要公网地址。
+// 需要：FEISHU_APP_ID、FEISHU_APP_SECRET；国际版 Lark 设 FEISHU_DOMAIN=lark。
+// 消息是卡片（JSON 2.0）。Slack 的弹框在飞书里没有，换成在会话里发一张表单卡片，提交后卡片变成「已提交」。
+import * as lark from "@larksuiteoapi/node-sdk";
+import { createReadStream } from "node:fs";
+import type { ActionCtx, Block, Btn, Field, Form, Messenger, Msg, MsgRef, SubmitHandler, Values } from "./model";
+
+/** 统一标记 → 飞书卡片 markdown */
+export function toLarkMd(t: string): string {
+  return t
+    .replace(/<@([\w-]+)>/g, "<at id=$1></at>")
+    .replace(/<(https?:\/\/[^|>]+)\|([^>]+)>/g, "[$2]($1)")
+    .replace(/<(https?:\/\/[^>]+)>/g, "$1")
+    .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\*)/g, "$1**$2**")
+    .replace(/(^|[^~])~([^~\n]+)~(?!~)/g, "$1~~$2~~");
+}
+const plain = (content: string) => ({ tag: "plain_text", content });
+const mdEl = (content: string, small = false) => ({ tag: "markdown", content: toLarkMd(content), ...(small ? { text_size: "notation" } : {}) });
+
+type Value = { k: "act"; a: string; v?: string } | { k: "form"; f: string; m: string; t: string };
+
+function button(b: Btn) {
+  const behaviors = b.url
+    ? [{ type: "open_url", default_url: b.url }]
+    : [{ type: "callback", value: { k: "act", a: b.action, v: b.value ?? "" } satisfies Value }];
+  return { tag: "button", text: plain(b.text), type: b.primary ? "primary" : "default", behaviors };
+}
+function row(elements: object[]) {
+  return { tag: "column_set", horizontal_spacing: "8px", columns: elements.map((el) => ({ tag: "column", width: "auto", elements: [el] })) };
+}
+
+export function renderBlocks(blocks: Block[]): object[] {
+  return blocks.map((b) => {
+    if (b.t === "md") return mdEl(b.text);
+    if (b.t === "ctx") return mdEl(b.texts.join(" · ") || " ", true);
+    const els: object[] = b.buttons.map(button);
+    if (b.more?.options.length)
+      els.push({
+        tag: "overflow",
+        options: b.more.options.map(([text, value]) => ({ text: plain(text), value })),
+        value: { k: "act", a: b.more.action } satisfies Value,
+      });
+    return row(els);
+  });
+}
+
+const card = (summary: string, elements: object[], title?: string) => ({
+  schema: "2.0",
+  config: { update_multi: true, width_mode: "fill", summary: { content: summary.slice(0, 100) } },
+  ...(title ? { header: { title: plain(title), template: "blue" } } : {}),
+  body: { elements },
+});
+
+function renderField(f: Field): object[] {
+  if (f.t === "md") return [mdEl(f.text)];
+  if (f.t === "ctx") return [mdEl(f.texts.join(" · ") || " ", true)];
+  const label = mdEl(`**${f.label}**${f.optional ? "" : " *"}${"hint" in f && f.hint ? `\n${f.hint}` : ""}`);
+  const options = f.t === "text" ? [] : f.options.map((o) => ({ text: plain(o.desc ? `${o.text}（${o.desc}）` : o.text), value: o.value }));
+  if (f.t === "text")
+    return [
+      label,
+      {
+        tag: "input",
+        name: f.id,
+        required: !f.optional,
+        width: "fill",
+        ...(f.multiline ? { input_type: "multiline_text", rows: 3, auto_resize: true } : {}),
+        ...(f.initial ? { default_value: f.initial } : {}),
+        ...(f.placeholder ? { placeholder: plain(f.placeholder) } : {}),
+      },
+    ];
+  if (f.t === "radio")
+    return [label, { tag: "select_static", name: f.id, required: !f.optional, width: "fill", options, ...(f.initial ? { initial_option: f.initial } : {}) }];
+  return [label, { tag: "multi_select_static", name: f.id, required: !f.optional, width: "fill", options, ...(f.initial?.length ? { selected_values: f.initial } : {}) }];
+}
+
+export function renderForm(form: Form): object {
+  if (!form.id) return card(form.title, form.fields.flatMap(renderField), form.title);
+  const submit = {
+    tag: "button",
+    name: "submit",
+    text: plain(form.submit ?? "提交"),
+    type: "primary",
+    form_action_type: "submit",
+    behaviors: [{ type: "callback", value: { k: "form", f: form.id, m: form.meta ?? "", t: form.title } satisfies Value }],
+  };
+  return card(form.title, [{ tag: "form", name: "form", elements: [...form.fields.flatMap(renderField), submit] }], form.title);
+}
+const doneCard = (title: string) => card(title, [mdEl(`✅ 已提交`, true)], title);
+
+/** 飞书接口不报 HTTP 错，靠 code 判断 */
+function ok<T extends { code?: number; msg?: string }>(r: T | undefined | null, what: string): T {
+  if (!r || (r.code ?? 0) !== 0) throw new Error(`飞书${what}失败：${r?.msg ?? "无返回"}（code ${r?.code}）`);
+  return r;
+}
+
+export function createFeishu(): Messenger & { handleCard(data: unknown): Promise<unknown> } {
+  const appId = process.env.FEISHU_APP_ID ?? "";
+  const appSecret = process.env.FEISHU_APP_SECRET ?? "";
+  if (!appId || !appSecret) throw new Error("缺少 FEISHU_APP_ID / FEISHU_APP_SECRET");
+  const isLark = process.env.FEISHU_DOMAIN === "lark";
+  const domain = isLark ? lark.Domain.Lark : lark.Domain.Feishu;
+  const client = new lark.Client({ appId, appSecret, domain });
+  const actions: { match: string | RegExp; fn: (a: ActionCtx) => Promise<void> }[] = [];
+  const forms = new Map<string, SubmitHandler>();
+  const idType = (to: string) => (to.startsWith("oc_") ? "chat_id" : to.includes("@") ? "email" : "open_id");
+  const later = (what: string, fn: () => Promise<void>) => void fn().catch((err) => console.error(`[feishu] ${what}`, err));
+
+  async function send(to: string, msg_type: string, content: object): Promise<MsgRef> {
+    const r = ok(
+      await client.im.message.create({ params: { receive_id_type: idType(to) }, data: { receive_id: to, msg_type, content: JSON.stringify(content) } }),
+      "发消息",
+    );
+    return { channel: r.data?.chat_id ?? to, ts: r.data?.message_id ?? "" };
+  }
+
+  /** 卡片按钮、「⋯」、表单提交都走这里；要在 3 秒内回应，所以真正的处理放到后台 */
+  async function onCard(data: any) {
+    const ev = data?.event ?? data;
+    const act = ev?.action ?? {};
+    const v = (act.value ?? {}) as Partial<Value>;
+    const user = ev?.operator?.open_id ?? "";
+    const c = ev?.context ?? ev;
+    const ref: MsgRef | undefined = c?.open_message_id ? { channel: c.open_chat_id ?? user, ts: c.open_message_id } : undefined;
+    if (v.k === "act" && v.a) {
+      const h = actions.find((x) => (typeof x.match === "string" ? x.match === v.a : x.match.test(v.a!)));
+      if (!h) return { toast: { type: "info", content: "这个按钮已经失效了" } };
+      const a: ActionCtx = { action: v.a, value: act.option ?? v.v ?? "", user, ref };
+      later(v.a, () => h.fn(a));
+      return { toast: { type: "info", content: "收到，处理中" } };
+    }
+    if (v.k === "form" && v.f) {
+      const h = forms.get(v.f);
+      if (!h) return { toast: { type: "info", content: "这张表单已经失效了" } };
+      const sub = { form: v.f, meta: v.m ?? "", values: (act.form_value ?? {}) as Values, user };
+      const errors = h.validate?.(sub);
+      if (errors && Object.keys(errors).length) return { toast: { type: "error", content: Object.values(errors)[0] } };
+      later(v.f, () => h.run(sub));
+      return { toast: { type: "success", content: "已提交" }, card: { type: "raw", data: doneCard(v.t ?? "表单") } };
+    }
+    return undefined;
+  }
+
+  return {
+    /** 测试用：直接喂一条卡片回调 */
+    handleCard: onCard,
+    name: isLark ? "Lark" : "飞书",
+    async userByEmail(email) {
+      const r = await client.contact.user.batchGetId({ params: { user_id_type: "open_id" }, data: { emails: [email] } }).catch(() => undefined);
+      const id = r?.data?.user_list?.find((u) => u.user_id)?.user_id;
+      if (!id) return undefined;
+      const u = await client.contact.user.get({ path: { user_id: id }, params: { user_id_type: "open_id" } }).catch(() => undefined);
+      return { id, name: u?.data?.user?.name ?? undefined };
+    },
+    async dm(userId) {
+      // 飞书直接按 open_id 发私聊，不用先开会话
+      return userId;
+    },
+    async post(to, m) {
+      return send(to, "interactive", card(m.text, renderBlocks(m.blocks)));
+    },
+    async update(ref, m) {
+      await client.im.message
+        .patch({ path: { message_id: ref.ts }, data: { content: JSON.stringify(card(m.text, renderBlocks(m.blocks))) } })
+        .then((r) => ok(r, "更新消息"))
+        .catch((err) => console.error("[update]", err));
+    },
+    async reply(ref, text) {
+      await client.im.message
+        .reply({ path: { message_id: ref.ts }, data: { msg_type: "text", content: JSON.stringify({ text }) } })
+        .then((r) => ok(r, "回复"))
+        .catch((err) => console.error("[reply]", err));
+    },
+    async sendText(to, text) {
+      await send(to, "text", { text });
+    },
+    async uploadImages(to, files, comment) {
+      const keys: string[] = [];
+      for (const f of files) {
+        const r: any = await client.im.image.create({ data: { image_type: "message", image: createReadStream(f) } });
+        const key = r?.image_key ?? r?.data?.image_key;
+        if (!key) throw new Error(`截图上传失败：${f}`);
+        keys.push(key);
+      }
+      await send(to, "interactive", card(comment, [mdEl(comment), ...keys.map((img_key) => ({ tag: "img", img_key, alt: plain(comment) }))]));
+    },
+    async permalink(ref) {
+      // 飞书没有单条消息的链接，给会话的链接
+      return `https://applink.${isLark ? "larksuite.com" : "feishu.cn"}/client/chat/open?openChatId=${ref.channel}`;
+    },
+    async openForm(a, form) {
+      await send(a.ref?.channel ?? a.user, "interactive", renderForm(form));
+    },
+    onAction(match, fn) {
+      actions.push({ match, fn });
+    },
+    onSubmit(form, h) {
+      forms.set(form, h);
+    },
+    async start() {
+      const dispatcher = new lark.EventDispatcher({}).register({ "card.action.trigger": onCard } as any);
+      const ws = new lark.WSClient({ appId, appSecret, domain, loggerLevel: lark.LoggerLevel.warn });
+      await ws.start({ eventDispatcher: dispatcher });
+    },
+  };
+}

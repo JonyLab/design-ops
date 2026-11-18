@@ -34,7 +34,7 @@ def main() -> None:
     ap.add_argument("--summary", default="", help="两三句：出了什么、重点看哪里")
     ap.add_argument("--pages", default="", help="页面名，逗号分隔")
     ap.add_argument("--method", default="playground", help="出稿方式，默认 playground")
-    ap.add_argument("--shots", nargs="*", default=[], help="截图（最多 4 张发到 Slack）")
+    ap.add_argument("--shots", nargs="*", default=[], help="截图（最多 4 张发到聊天里）")
     ap.add_argument("--share-url", help="已有的分享页地址（分享平台等）")
     ap.add_argument("--preview", help="本机打开稿子的命令和路由")
     a = ap.parse_args()

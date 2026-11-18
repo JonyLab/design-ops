@@ -12,9 +12,10 @@
 - **机器人在 launchd 里跑，读不了 `~/Documents`**（macOS 隐私保护）。改完 `bot/` 跑 `scripts/deploy-bot.sh` 部署并重载；本地调试 `bot/run.sh` 前先 `launchctl unload ~/Library/LaunchAgents/local.design-ops.prd-review-bot.plist`，避免两个进程同时连 Slack。日志 `~/Library/Logs/prd-review-bot.log`。
 - **配置在 `config.env`**（从 `config.example.env` 复制，不进仓库）。**凭证只在钥匙串**，不打印、不落盘、不写进代码。
 - **发给产品必须经过设计师确认**：任何新功能都不能绕过「发给产品」这一步。
-- Slack App 权限：`chat:write`、`im:write`、`users:read`、`users:read.email`、`files:write`。加权限要改 `bot/slack-manifest.json` 并在 Slack 后台重新安装。
+- **平台相关的代码只放在适配层**：聊天在 `bot/src/chat/`（`CHAT=slack|feishu`），台账在 `bot/src/ledger.ts`，需求回写在 `bot/src/meegle.ts`。`index.ts`、`board.ts`、`ui.ts` 不直接调任何平台；新消息和表单用 `chat/model.ts` 的结构写。说明见 `docs/adapters.md`。
+- Slack App 权限：`chat:write`、`im:write`、`users:read`、`users:read.email`、`files:write`（改 `bot/slack-manifest.json`）。飞书应用权限见 `docs/feishu-setup.md`。
 
 ## 约定
 
-- TypeScript + Bun + `@slack/bolt`（Socket Mode）。改完跑 `cd bot && bunx tsc --noEmit`。
+- TypeScript + Bun；Slack 用 `@slack/bolt`（Socket Mode），飞书用 `@larksuiteoapi/node-sdk`（长连接）。改完跑 `cd bot && bunx tsc --noEmit`。
 - 不要把真实的需求内容、人名、内部链接、文档 token 写进仓库；样例一律用虚构内容。

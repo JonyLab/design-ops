@@ -1,15 +1,18 @@
 // 本机看板：按「球在谁手里」列出每条需求，能直接操作。机器人启动时一起起，地址 http://localhost:4317
 // 数据每次打开现读：定时任务的 state.json + 机器人的 bot-state.json + replies/。
-// 操作和 Slack 按钮走同一套函数（index.ts 传进来），Slack 里的消息会跟着变。
-// 要填单子的操作（开始出稿勾页面、发给产品改问题）不在网页重做，按钮直接跳到 Slack 那条消息。
+// 操作和聊天里的按钮走同一套函数（index.ts 传进来），聊天里的消息会跟着变。
+// 要填单子的操作（开始出稿勾页面、发给产品改问题）不在网页重做，按钮直接跳到聊天里那条消息。
+// 页面文案按 Slack 写，输出时换成实际用的平台名（见 boardHtml）。
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
+import { chat } from "./chat";
 import { BASE, REPLIES, isTest, loadState, meegleUrl, readShadow } from "./store";
 import type { DraftEntry, MsgRef, Postpone, ReqEntry, State } from "./types";
 import { pageState } from "./ui";
 
 const PORT = Number(process.env.BOARD_PORT ?? 4317);
+const CHAT_NAME = chat.name;
 /** 每次机器人启动换一个；页面发现变了就整页重载，免得旧页面拿到新按钮却没有对应的脚本 */
 const BUILD = String(Date.now());
 
@@ -1182,7 +1185,11 @@ function maskCards(cards: Card[]) {
   });
 }
 
+/** 页面文案里写的是「Slack」，按实际用的聊天平台换掉 */
 function boardHtml(showTest: boolean, mask = false): string {
+  return renderBoard(showTest, mask).replaceAll("Slack", CHAT_NAME);
+}
+function renderBoard(showTest: boolean, mask = false): string {
   MASK = mask;
   const { cards: all, weekly: weekly0, ledger: ledger0 } = buildCards();
   if (mask) maskCards(all);
@@ -2254,9 +2261,9 @@ export function startBoard(actions: BoardActions) {
       if (url.pathname === "/go") {
         const c = url.searchParams.get("c") ?? "";
         const t = url.searchParams.get("t") ?? "";
-        if (!/^[A-Z0-9]+$/.test(c) || !/^\d+\.\d+$/.test(t)) return res.writeHead(400).end("链接不对");
+        if (!/^[\w-]+$/.test(c) || !/^[\w.-]+$/.test(t)) return res.writeHead(400).end("链接不对");
         const link = await actions.permalink({ channel: c, ts: t });
-        if (!link) return res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end("Slack 里找不到这条消息");
+        if (!link) return res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end(CHAT_NAME + " 里找不到这条消息");
         return res.writeHead(302, { location: link }).end();
       }
       if (url.pathname === "/shot") {

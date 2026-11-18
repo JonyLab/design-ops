@@ -15,8 +15,14 @@ cat > "$DST/run.sh" <<RUN
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:\$PATH"
 set -a; source "$DST/config.env"; set +a
 export PRD_REVIEW_DIR="$HOME/Library/Application Support/prd-review-shadow"
-export SLACK_BOT_TOKEN="\$(security find-generic-password -s prd-review-bot-token -w)"
-export SLACK_APP_TOKEN="\$(security find-generic-password -s prd-review-app-token -w)"
+case "\${CHAT:-slack}" in
+  feishu|lark)
+    export FEISHU_APP_ID="\$(security find-generic-password -s prd-review-feishu-app-id -w)"
+    export FEISHU_APP_SECRET="\$(security find-generic-password -s prd-review-feishu-app-secret -w)" ;;
+  *)
+    export SLACK_BOT_TOKEN="\$(security find-generic-password -s prd-review-bot-token -w)"
+    export SLACK_APP_TOKEN="\$(security find-generic-password -s prd-review-app-token -w)" ;;
+esac
 cd "$DST"
 exec bun src/index.ts
 RUN
