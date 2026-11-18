@@ -1,0 +1,88 @@
+# bot · 设计预审 Slack 机器人
+
+「设计助手」（Design Desk）Slack 机器人，原名「设计预审」（Socket Mode，本机 launchd 常驻）。设计日常只点三次：**开始出稿 → 发给产品 → 快审通过**。
+
+## 消息和按钮（2026-11-17 已实现）
+
+原则：每条消息一个主按钮、最多 3 个，其余进「⋯」。刻意不做：跳过设计确认直接发产品；通知研发；按页面逐个放按钮。
+
+| 消息（发给谁） | 主按钮 | 其他按钮 | ⋯ |
+| --- | --- | --- | --- |
+| 预审结果（设计，一个需求一条） | **开始出稿** | 发给产品（有 P0 且没发过时）、预审详情（链接） | 重新预审、标记不需要设计、不再提醒、这次不发给产品 |
+| 发给产品（产品） | **逐条回复**（提交后变「修改答复」） | 预审详情（文字链接） | — |
+| 产品答复了（设计） | **按答复出稿** | 再问一句 | — |
+| 出稿任务已排队（设计） | — | 取消（出稿助手领走前） | — |
+| 出稿完成（设计，先发 2～4 张截图，附分享页、demo 和画布链接） | **快审通过** | 重出、打开预览（可操作 demo） | 快审通过，直接标记已完成；在 Claude 里调设计；画布改完了，重新导出分享页 |
+| 运行异常（设计） | **重试** | — | — |
+
+各按钮做什么：
+
+- **开始出稿**：弹出页面清单。能出的默认勾选（「不介入」页默认不勾，研发可以自己出）；深度介入页另有一组「出 2～3 版对比」，默认勾；被 P0 卡住的列在「暂不能出」里写明等哪条 P0；出稿方式是「待定 / 不出稿」的列在「不在出稿范围」。可写一句给出稿 AI 的补充说明。确认后写出稿任务，台账阶段改「出稿中」。
+- **发给产品**：先弹预览，每条问题和选项都能改，清空问题文字就是不问这条；点弹框里的「发给产品」才发出。这是发给产品的唯一入口，定时任务不能绕过。
+- **重新预审**：在 state.json 这条需求上写 `force_review: true`（定时任务在跑时先排队，跑完再写），下次定时运行重跑。
+- **标记不需要设计**：state.json 写 `no_design: true`（定时任务以后跳过它），台账阶段改「暂停」、下一步写「设计标记：不需要设计」，记进周报。可在 ⋯ 里撤销。
+- **不再提醒**：这条需求以后的预审结果不再私信（台账照常更新）。可在 ⋯ 里恢复。
+- **按答复出稿**：同一个页面清单，产品答过的 P0 对应的页面自动解锁并默认只勾这些页；答复会带进出稿任务。
+- **再问一句**：设计写一个问题（可带选项），点「发给产品」后作为补充问题发给同一个产品，产品仍在表单里答，答复照常落盘、回填。
+- **快审通过**：台账阶段改「待过稿」（⋯ 里可直接「已完成」），下一步写「Claude Design 画布」（旧的代码稿写分支名），事件记进 `events.jsonl`，定时任务写周报时列进「本周变化」。
+- **重出**：填一句意见，在同一张 Claude Design 画布上按意见重出（出稿助手会按意见改结构，不在原结构上修补）；按答复出稿也接着改这张画布。
+- **打开预览**：打开分享平台上的分享页（截图 + 每页设计要点 + 方向对比 + 假设，团队内有链接就能看，重出后同一地址更新），可以直接转给产品、研发；没有分享页时打开 Figma 链接或弹出本机启动命令。⋯ 里「本机打开可交互的稿子」给出本机启动命令和路由。
+- **在 Claude 里调设计**（⋯）：打开这份稿子的 Claude Design 画布（设计系统真组件，只有你能看），直接改或留评论让 Claude 改。改完点 ⋯「画布改完了，重新导出分享页」：出稿助手把画布读回来重新截图、打包，分享页和 demo 链接不变。
+- **重试**：出稿失败 → 重新排队；发给产品失败 → 重发；队列文件处理失败 → 放回队列；定时任务出错 → 把受影响的需求标记重新预审。
+
+## 和定时任务怎么配合
+
+```
+prd-review-shadow（每 30 分钟）──写 outbox/review-*.json──▶ 机器人：预审结果消息
+                                └─写 outbox/error-*.json───▶ 机器人：运行异常 [重试]
+机器人 ──写 draft-jobs/<id>.json──▶ ai-draft-runner（每 10 分钟，有 ~/Documents 权限）
+       ◀─读 draft-results/<id>.json + 截图──┘  网页端在 Claude Design 画布出稿（设计系统），scripts/export-canvas.py 导出、截图，传分享平台
+机器人 ──写 replies/*.json、events.jsonl、state.json（force_review / no_design）──▶ prd-review-shadow 回填文档、台账、周报
+```
+
+机器人跑在 launchd 里读不了 `~/Documents`，所以不自己起 `claude -p` 出稿，而是交给 Claude 应用的定时任务「AI 出稿助手」（`ai-draft-runner`）。两个任务的提示词备份在 `../scheduled-task/`。
+
+## 文件格式
+
+数据目录 `~/Library/Application Support/prd-review-shadow/`（`~/Documents/prd-review-shadow` 是指向它的符号链接）。字段的权威定义在 `src/types.ts`。
+
+- `outbox/review-<work_item_id>-<时间>.json`：预审结果，`kind: "review"`，含 one_liner、prd_type、title、next_step、schedule、p0[{short, detail}]、pages[{name, system, method, cell, blocked_by, reason}]、counts、links{report_doc, pm_doc, meegle, prd, weekly}、report_path、pm、pm_request（要发给产品的问题，格式同下面的旧请求）或 pm_note。
+- `outbox/error-<时间>.json`：`{kind:"error", title, detail, work_item_ids}`。
+- `outbox/<id>.json`（旧格式，仍兼容）：单独的发给产品请求 `{id, work_item_id, req_name, pm_name, pm_email, title, doc_url, questions:[{short, question, options?}]}`。
+- `draft-jobs/<id>.json` → `running/` → `done/`：出稿任务，pages[{name, method, cell, variants}]、answers、note、feedback、canvas_url（这条需求已有的画布，重出 / 补出接着改）；branch、worktree 只给旧的代码稿用。
+- `draft-results/<id>.json` + `draft-results/<id>/*.png`：出稿结果，status ok / error、summary、pages、screenshots、canvas_url、share_url、demo_url、preview；旧的代码稿还有 branch、worktree、commit、checks。
+- `replies/`：产品答复；`events.jsonl`：快审通过、不需要设计等周报事件；`bot-state.json`：机器人状态。
+
+## 看板
+
+机器人顺带起一个本机只读网页：<http://localhost:4317>（`src/board.ts`，端口可用 `BOARD_PORT` 改）。按「球在谁手里」分四列：轮到你 / 等产品回复 / AI 出稿中 / 待过稿·已完成，每张卡写等了多久、下一步在 Slack 点哪个按钮、P0 答没答。等产品超过 2 天变黄、4 天变红，顶部写「最该催」的那条。测试数据默认隐藏。每次打开现读 state.json、bot-state.json、replies/，页面每 30 秒自动刷新。
+
+网页上能直接点（和 Slack 按钮走同一套函数，Slack 消息会跟着变）：
+
+| 卡片 | 主按钮 | 其他 / ⋯ |
+| --- | --- | --- |
+| 预审完 / 产品答复了 | **一键出稿**：按 Slack 弹框的默认勾选（能出的都出，「不介入」页不出，深度介入页出 2～3 版对比，被没答的 P0 卡住的不出；之前出过稿的只出答复解锁的页），弹框里先列出要出哪几页、可写补充说明 | 去 Slack 自己勾选 |
+| 机器人上线前预审的（没有页面清单） | **一键出稿** = 重新预审 + 预审结果一到按默认勾选自动出稿（记在 bot-state.json 的 `auto_draft`） | — |
+| 等产品回复（旧工作流发的，产品没有答复表单） | **重新发给产品**：从产品版文档（`pm-doc-<id>.xml` 的 P0 表）取问题全文，可改可加选项，确认后机器人私信带「逐条回复」表单 | 催一下 |
+| 等产品回复 | **催一下**（等满 2 天变主按钮）：弹出话术可改，确认后机器人私信产品，卡上记「已催 N 次」 | 去 Slack；⋯ 先出不卡的页 |
+| 待快审 | **快审通过**；截图点开看大图 | 重出（写一句意见）、打开预览、⋯ 快审通过直接标记已完成 |
+| 出稿失败 | **重试** | ⋯ 在 Slack 里看 |
+| 轮到你（要勾页面 / 改问题） | **去 Slack 开始出稿 / 按答复出稿 / 发给产品**，直接跳到那条消息 | — |
+| 机器人上线前预审的需求 | **重新预审**（Slack 里没有带按钮的消息，重审后机器人会补发） | — |
+| 所有进行中的卡 | — | ⋯ 重新预审、标记不需要设计、不再私信提醒；排队中可取消出稿 |
+| 页面底部「不需要设计」 | 恢复 | — |
+| 轮到你 / 等产品 | — | **往后排**：看板估工作量和排期（`postponePlan`），确认后记 `bot-state.json` 的 `postpones`、state.json 的 `postponed`，台账改暂停、写 events.jsonl；要写 Meegle 的放进 `meegle-ops/<id>.json`，机器人马上起 `claude -p`（规则 `prompts/meegle-writeback.md`）写评论和「UI/UX 设计」排期，结果在 `meegle-ops/results/`，私信结果 |
+| 待快审 / 待过稿，稿子没有分享页 | — | **生成分享页**：写一个 `mode: "share"` 的出稿任务（`share_for` 指向原出稿），出稿助手在已有分支上截图、做分享页传分享平台，不改代码；结果回填原出稿的 share_url（bot-state.json 的 `share_jobs`） |
+| 轮到你 / 等产品（还没出过稿） | — | ⋯ **关联已有的稿子**：手工让 AI 出的稿，填分支（worktree 路径、分享页可选）。选「出完了」写一份带 `linked` 的结果文件（同 `scripts/link-draft.py`），选「还在出」卡片进「AI 出稿中」，出完点「已出完，待快审」。机器人读不了 ~/Documents，要截图就用 `scripts/link-draft.py` |
+
+只接受 `localhost:4317` 本机页面发来的操作（校验 Host、Origin 和自定义请求头），别的网站借浏览器点不了。「催一下」记录在 bot-state.json 的 `nudges` 里。
+
+## 测试
+
+测试数据的 id 和 work_item_id 都以 `test-` 开头，pm_email 用自己的邮箱，问题就发给自己。测试需求不写 state.json；台账只在文件里带了 `ledger_record_id` 时写（台账里有一行「【测试，可删】出稿链路自测」，`reczz28ab6jmROtU`）。把测试文件先写成 `.tmp` 再改名放进 `outbox/`，30 秒内会收到消息。
+
+## 运行
+
+Token 存在钥匙串：`prd-review-bot-token`（xoxb-）、`prd-review-app-token`（xapp-）。权限只有 `chat:write`、`im:write`、`users:read`、`users:read.email`、`files:write`（截图用 files:write 上传）。
+常驻：改完代码跑 `bunx tsc --noEmit`，再跑 `../scripts/deploy-bot.sh`，它把 bot 拷到 `~/Library/Application Support/prd-review-bot` 并重载 launchd 服务。
+日志：`~/Library/Logs/prd-review-bot.log`。本地调试可直接 `./run.sh`（先 `launchctl unload ~/Library/LaunchAgents/local.design-ops.prd-review-bot.plist`，避免两个进程同时连）。Slack App 配置见 `slack-manifest.json`。

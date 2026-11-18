@@ -1,0 +1,4 @@
+node_modules/
+bot/logs/
+.DS_Store
+config.env

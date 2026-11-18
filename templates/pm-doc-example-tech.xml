@@ -1,0 +1,57 @@
+<title>【设计预审】积分结算引擎</title>
+
+<!-- 虚构样例：技术方案型 PRD 的产品版文档。需求、链接、人名、日期都是编的。 -->
+
+<callout emoji="📌" background-color="light-gray" border-color="gray">
+  <p>更新于 2026-11-13 · 依据 PRD revision 12 · 设计预审对 PRD 的自动检查，有疑问找 <cite type="user" user-id="ou_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"></cite></p>
+  <p>PRD：<a href="https://example.feishu.cn/docx/EXAMPLE_TECH_PRD">积分结算引擎 PRD v1.0</a> · Meegle：<a href="https://project.feishu.cn/example/story/detail/10002">需求 10002</a></p>
+</callout>
+
+<h1>结论</h1>
+<p>这份 PRD 写清了系统层面的内容：积分发放与扣减的记账规则、日终结算、和订单系统的对账。但还没有写到<b>操作层</b>：谁会用、在什么场景下、在哪个页面做什么。</p>
+<p>补上这一部分，设计才能开始判断和出稿。体验检查暂不逐项进行，补完后再做完整预审。</p>
+
+<callout emoji="❗" background-color="light-red" border-color="red">
+  <h2>P0：先补一页操作层说明</h2>
+  <p>不需要原型，按下面 5 项各写几行即可：</p>
+  <ol>
+    <li seq="auto"><b>使用角色</b>：哪些岗位会用（例如运营、财务、客服），各自主要看什么、做什么。</li>
+    <li seq="auto"><b>主要任务</b>：3～5 个，每个写成「谁在什么时候做什么，做完结果去哪」。例如「财务每天日终结算失败时，在哪里看到失败步骤、怎么重试或跳过」。</li>
+    <li seq="auto"><b>页面清单</b>：每个页面一句话说明用途。可以从下方候选页面里勾选、增删。</li>
+    <li seq="auto"><b>每页的主操作</b>：页面上能做哪些操作；哪些会改数据或动账，要不要复核、谁有权限。</li>
+    <li seq="auto"><b>异常谁来处理</b>：日终失败、对账对不上时，谁在哪里看到、怎么处理。</li>
+  </ol>
+</callout>
+
+<h1>从正文推断的候选页面（请确认）</h1>
+<p>PRD 里没有页面清单，下面是按正文中「需要人看、需要人处理」的内容推断的，请勾选本期要做的，并补上漏掉的。页面做在哪个后台也请一并确认。</p>
+<table>
+  <colgroup><col width="240"/><col width="260"/><col width="260"/></colgroup>
+  <thead><tr><th background-color="light-gray">候选页面</th><th background-color="light-gray">推断依据</th><th background-color="light-gray">可能涉及的高风险操作</th></tr></thead>
+  <tbody>
+    <tr><td>积分分录查询</td><td>每笔发放 / 扣减都记成分录（§4）</td><td>冲正</td></tr>
+    <tr><td>日终结算监控</td><td>日终 6 步，失败时停在该步等人工介入（§7）</td><td>重试、跳过</td></tr>
+    <tr><td>对账差异处理</td><td>和订单系统对账不平要处置（§8）</td><td>差异处置；会阻塞次日发放</td></tr>
+    <tr><td>积分负债汇总</td><td>财务月结要看未兑换积分总额（§9）</td><td>无（只读）</td></tr>
+  </tbody>
+</table>
+
+<h1>已经能看出来的待定事项</h1>
+<ul>
+  <li><b>冲正规则未定义</b>：§4.3 引用了「冲正流程」，正文没有。</li>
+  <li><b>章节编号重复</b>：§七下有两个「7.2」。</li>
+  <li><b>PRD 没写迭代</b>：无法和 Meegle 的 2026.12.07 核对。</li>
+</ul>
+
+<h1>排期</h1>
+<p>前端还没排期，按 Meegle 的计划迭代 2026.12.07 推算，前端开工日为 11-23。这是长周期的新模块，按单个迭代推算可能不准，前端排期定下后以它为准重算。</p>
+<table>
+  <colgroup><col width="220"/><col width="120"/><col width="300"/></colgroup>
+  <thead><tr><th background-color="light-gray">节点</th><th background-color="light-gray">日期</th><th background-color="light-gray">当前状态</th></tr></thead>
+  <tbody>
+    <tr><td>操作层说明补齐</td><td>11-14</td><td>还剩 1 天</td></tr>
+    <tr><td>设计稿完成</td><td>11-19</td><td>依赖操作层说明</td></tr>
+    <tr><td>产品、设计、研发三方过稿</td><td>11-21</td><td>依赖操作层说明</td></tr>
+  </tbody>
+</table>
+<p>只读的查询类页面（积分分录、积分负债汇总）在页面清单确认后，可以先按现有后台样式出；日终监控、对账差异处理这类需要定处理流程的页面，等操作层说明补齐后再出。</p>

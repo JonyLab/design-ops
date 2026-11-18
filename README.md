@@ -1,0 +1,141 @@
+# design-ops
+
+一个 UX 设计师的个人设计流水线，用 Claude 搭的：PRD 进入设计环节后，自动预审、把要先定的问题送到产品手里、收回答复、汇总成台账和周报，再一键让 AI 出可交互的设计稿。
+
+[English summary below](#english)
+
+> 这是从一套真实在用的流水线里抽出来的**参考实现**，不是装上就能用的产品。它和飞书、Meegle、Slack、Claude 应用的定时任务、Claude Design 绑得比较紧。最值得拿走的是流程设计和提示词；代码可以照着改成你自己的工具链。
+
+## 它解决什么问题
+
+设计师常在 PRD 已经排进迭代后才拿到它，然后发现缺状态、缺权限、缺失败提示、前后矛盾，来回问产品又耗掉几天。这套流水线把这些检查前移、自动化：
+
+- **预审**：需求一停到设计节点，就按一份检查清单读 PRD，分出 P0（不定就没法出稿）、P1（出稿时一起定）、P2（上线后再改），并判断每个页面设计该怎么参与。
+- **问产品**：P0 整理成一份给产品看的文档（去掉设计术语），**设计师预览、删改、确认后**才私信给产品；产品在 Slack 里逐条选答复。
+- **台账和周报**：所有需求进飞书多维表格，周报只写本周变化和重点。
+- **AI 出稿**：设计师勾选页面，后台的 Claude 用团队设计系统的真组件出可交互的稿，截图私信回来，设计师快审通过或重出。
+- **看板**：本机一个网页控制台，看谁在等谁、等了多久、哪条该催；带一键脱敏，方便截图演示。
+
+## 整条流水线
+
+```
+Meegle（停在设计节点的需求）
+   │  定时任务 prd-review-shadow，工作日每 30 分钟
+   ▼
+prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + 台账 + 本周周报
+   │
+   └─▶ 预审结果交给机器人 ──▶ 私信设计师（一个需求一条）
+          ├─ [发给产品]（P0 有变化时）──▶ 预览可删改 ──▶ 私信产品 ──▶ 逐条答复 ──▶ 回填文档和台账
+          └─ [开始出稿] / [按答复出稿] ──▶ 出稿任务 ──▶ 定时任务 ai-draft-runner 领取
+                 网页端在 Claude Design 里用设计系统出可交互的稿（APP 页出 Figma）
+                 ──▶ 截图和分享链接私信设计师 ──▶ [快审通过] / [重出]
+```
+
+几条刻意的设计：
+
+- **发给产品必须经过设计师确认**，机器人不会自己发。
+- 每条消息一个主按钮、最多 3 个，其余收进「⋯」。
+- PRD 小改先用便宜的模型判断影不影响设计，不影响就不重审、不打扰人。
+- 定时任务和机器人之间只靠本地文件夹里的 JSON 文件传消息（先写 `.tmp` 再改名），互不依赖。
+
+## 目录
+
+| 路径 | 是什么 |
+| --- | --- |
+| `skills/prd-review/` | 通用版预审规则（检查清单、分档、输出模板）。放进你设计系统仓库的 `.claude/skills/` 下用，按团队情况改 |
+| `scheduled-task/` | 两个 Claude 定时任务的提示词：`prd-review-shadow`（预审）、`ai-draft-runner`（AI 出稿） |
+| `bot/` | 「设计助手」Slack 机器人（Bun + `@slack/bolt`，Socket Mode，不需要公网地址）和本机看板，见 `bot/README.md` |
+| `templates/` | 产品版文档、技术方案型文档、周报的样例（飞书文档 XML，内容是虚构的） |
+| `scripts/` | 部署、备份、PRD 文本快照与比较、画布导出等维护脚本 |
+| `操作说明.md` | 设计师日常怎么用看板和机器人 |
+
+## 依赖
+
+- macOS（机器人用 launchd 常驻，凭证放钥匙串）
+- [Bun](https://bun.sh)
+- Claude 桌面应用：定时任务、Claude Design（出稿用）
+- Slack 工作区，能装一个自建 App
+- 飞书 + 飞书命令行工具 `lark-cli`：读 PRD、写文档和多维表格
+- Meegle（飞书项目）MCP：找候选需求、读排期。换成别的项目管理工具要改预审任务的第 1 步
+- 一个放设计系统的代码仓库（预审要读它的组件登记表，出稿要用它的组件）
+
+## 上手
+
+1. **配置**
+
+   ```bash
+   cp config.example.env config.env
+   ```
+
+   填 `DESIGNER_EMAIL`、`DESIGN_REPO`、`MEEGLE_STORY_URL`。
+
+2. **Slack App**：用 `bot/slack-manifest.json` 在 Slack 后台建 App，开 Socket Mode，把两个 token 存进钥匙串：
+
+   ```bash
+   security add-generic-password -s prd-review-bot-token -a "$USER" -w
+   ```
+
+   ```bash
+   security add-generic-password -s prd-review-app-token -a "$USER" -w
+   ```
+
+3. **预审规则**：把 `skills/prd-review/` 拷到设计系统仓库的 `.claude/skills/prd-review/`，按团队的设计规范改检查清单。
+
+4. **定时任务**：在 Claude 应用里新建两个定时任务，内容分别用 `scheduled-task/` 下的两个文件。先把里面的尖括号占位（`<project_key>`、`<你的飞书 open_id>`、设计系统和 Figma 组件库链接等）和路径换成你自己的。
+
+5. **机器人和看板**
+
+   ```bash
+   cd bot && bun install
+   ```
+
+   ```bash
+   scripts/deploy-bot.sh
+   ```
+
+   看板在 <http://localhost:4317>。日志在 `~/Library/Logs/prd-review-bot.log`。
+
+## 运行数据（不在仓库里）
+
+默认在 `~/Library/Application Support/prd-review-shadow/`：
+
+| 路径 | 是什么 |
+| --- | --- |
+| `state.json` | 每条需求的预审状态、P0、文档链接；`force_all` / 单条 `force_review` 用来强制重审 |
+| `reports/` | 每次预审的完整报告（markdown） |
+| `outbox/`、`replies/`、`bot-state.json`、`events.jsonl` | 机器人的消息队列、产品答复、机器人状态、周报事件 |
+| `draft-jobs/`、`draft-results/` | 出稿任务和结果、截图 |
+| `run.lock` | 防止两次运行同时进行；手动改 `state.json` 前先确认它不在 |
+
+## 凭证
+
+只放 macOS 钥匙串，不写进代码和配置文件：
+
+| 名称 | 用途 |
+| --- | --- |
+| `prd-review-bot-token` | Slack Bot token（xoxb-） |
+| `prd-review-app-token` | Slack App-level token（xapp-，Socket Mode 用） |
+
+机器人起的 Claude 子进程会去掉所有 Slack token 环境变量。
+
+## 许可证
+
+MIT
+
+---
+
+<a id="english"></a>
+
+## English
+
+**design-ops** is a personal design pipeline for a UX designer, built on Claude. When a requirement reaches the design stage it:
+
+1. **Pre-reviews the PRD** against a checklist and sorts gaps into P0 (blocks design), P1 (settle while designing) and P2 (fix after launch), and decides how much design involvement each page needs.
+2. **Sends the P0 questions to the PM** as a plain-language doc. The designer always previews and confirms before anything goes out. The PM answers item by item in Slack.
+3. **Keeps a ledger and a weekly digest** in Feishu/Lark Base and Docs.
+4. **Drafts designs with AI**: the designer picks pages, Claude builds interactive mockups with the team's real design-system components, and sends screenshots back for a quick approve-or-redo.
+5. **Local dashboard** showing who is waiting on whom, with a one-click redact mode for demos.
+
+This is a **reference implementation** extracted from a pipeline in daily use, not a turnkey product. It is tightly coupled to Feishu/Lark, Meegle, Slack, Claude desktop scheduled tasks and Claude Design. The most reusable parts are the workflow design and the prompts (`scheduled-task/`, `skills/prd-review/`). Prompts and docs are in Chinese.
+
+Stack: TypeScript, Bun, `@slack/bolt` (Socket Mode), macOS launchd and Keychain. See the Chinese sections above for setup. MIT licensed.

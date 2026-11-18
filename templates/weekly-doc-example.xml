@@ -1,0 +1,21 @@
+<title>设计预审周报 · 11-16～11-22（W47）</title>
+
+<!-- 虚构样例：需求、链接、日期都是编的，只用来示范周报结构。完整需求清单看台账，周报只写变化和重点。 -->
+
+<callout emoji="📌" background-color="light-gray" border-color="gray"><p>本周进入设计环节、由设计预审自动检查过的需求的变化。完整清单看 <a href="https://example.feishu.cn/base/EXAMPLE_LEDGER">设计需求台账</a>。由 PRD 预审定时任务维护，更新于 2026-11-20 17:30。</p></callout>
+
+<h1>本周变化</h1>
+<ul>
+<li><b>会员积分后台</b> 新进入设计：P0 3 项（复核、过期规则生效范围、手机号权限）。<a href="https://example.feishu.cn/docx/EXAMPLE_REPORT_1">预审详情</a></li>
+<li><b>积分结算引擎</b> 新进入设计：技术方案型，等产品补一页操作层说明。<a href="https://example.feishu.cn/docx/EXAMPLE_REPORT_2">预审详情</a></li>
+<li><b>优惠券发放</b> 产品已答复 2 个 P0，答复不改结构，变成可出稿。<a href="https://example.feishu.cn/docx/EXAMPLE_REPORT_3">预审详情</a></li>
+<li><b>订单导出</b> AI 稿快审通过（待过稿）。</li>
+<li><b>消息中心</b> PRD 小改，不影响设计：只改了文案。</li>
+<li><b>客服工单看板</b> 设计往后排到 12.21 迭代（预估 12-08～12-12）。</li>
+</ul>
+
+<h1>本周重点</h1>
+<ul>
+<li><b>会员积分后台</b>：P0 要在 11-14 前定，否则建议调积分和规则配置拆到下个迭代。</li>
+<li><b>可以直接出稿</b>：优惠券发放。</li>
+</ul>

@@ -1,0 +1,98 @@
+<title>【设计预审】会员积分后台</title>
+
+<!-- 虚构样例：需求、链接、人名、日期都是编的，只用来示范产品版文档的结构和措辞。 -->
+
+<callout emoji="📌" background-color="light-gray" border-color="gray">
+  <p>更新于 2026-11-12 18:04 · 依据 PRD revision 42 · 设计预审对 PRD 的自动检查，有疑问找 <cite type="user" user-id="ou_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"></cite></p>
+  <p>PRD：<a href="https://example.feishu.cn/docx/EXAMPLE_PRD">会员积分后台 PRD v1.0</a> · Meegle：<a href="https://project.feishu.cn/example/story/detail/10001">需求 10001</a></p>
+</callout>
+
+<h1>结论</h1>
+<p>共 14 项待补：<b><span text-color="red">P0 3 项</span></b>，P1 8 项，P2 3 项。</p>
+<p>下面 3 件事定下来之前，<b>手动调积分、积分规则配置</b>没法出设计稿；<b>积分流水查询、会员积分详情</b>可以先按现有后台样式出。</p>
+<p>另外请确认一件事：这些页面放在哪个后台。PRD 原型是一个独立的「Points Admin」，现有运营后台里没有积分相关菜单。</p>
+
+<callout emoji="❗" background-color="light-red" border-color="red">
+  <h2>P0：先定这 3 件，才能出设计稿</h2>
+</callout>
+<table>
+  <colgroup><col width="40"/><col width="150"/><col width="300"/><col width="240"/><col width="100"/></colgroup>
+  <thead><tr><th background-color="light-gray">#</th><th background-color="light-gray">要定什么</th><th background-color="light-gray">PRD 现在怎么写</th><th background-color="light-gray">为什么要先定</th><th background-color="light-gray">谁来定</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td><b>手动调积分要不要复核</b></td><td>§5.2 写「客服可在后台为会员补发或扣减积分」，没写金额上限，也没写是否需要第二个人审批。</td><td>决定页面是「提交即生效」还是「提交审批 + 待审列表」，两种页面结构完全不同；积分可兑换现金券，直接影响资金。</td><td>产品 + 财务</td></tr>
+    <tr><td>2</td><td><b>积分过期规则改了以后，对已有积分生效吗</b></td><td>§6.1 写过期时间可配置；§6.3 写「规则调整不影响历史数据」，但原型的规则页有「立即对全部会员生效」开关。</td><td>规则页要不要做「影响预览」和二次确认取决于这一条；改错会让一批会员的积分提前过期，不可撤回。</td><td>产品</td></tr>
+    <tr><td>3</td><td><b>谁能看会员手机号</b></td><td>§4 积分详情页显示会员手机号；§9 又写「后台不展示完整手机号」。</td><td>手机号属于个人信息，查看权限是合规要求；不定就没法设计详情页的敏感字段。</td><td>产品 + 合规</td></tr>
+  </tbody>
+</table>
+
+<h1>排期</h1>
+<p>前端还没排期，按 Meegle 的计划迭代 2026.12.07 推算，前端开工日为 11-23。</p>
+<table>
+  <colgroup><col width="220"/><col width="120"/><col width="300"/></colgroup>
+  <thead><tr><th background-color="light-gray">节点</th><th background-color="light-gray">日期</th><th background-color="light-gray">当前状态</th></tr></thead>
+  <tbody>
+    <tr><td>P0 全部定下来</td><td>11-14</td><td>还剩 2 天</td></tr>
+    <tr><td>设计稿完成</td><td>11-19</td><td>可先出只读页面</td></tr>
+    <tr><td>产品、设计、研发三方过稿</td><td>11-21</td><td>依赖 P0</td></tr>
+  </tbody>
+</table>
+<p>如果 P0 拖到下周，可选的做法：</p>
+<ol>
+  <li seq="auto"><b>先出只读页面</b>：积分流水、会员积分详情先按现有后台样式出稿，调积分和规则配置等 P0 定了再出。</li>
+  <li seq="auto"><b>拆到下个迭代</b>：手动调积分和规则配置拆出去，本迭代只做查询。</li>
+</ol>
+
+<h1>页面</h1>
+<table>
+  <colgroup><col width="220"/><col width="160"/><col width="380"/></colgroup>
+  <thead><tr><th background-color="light-gray">页面</th><th background-color="light-gray">设计怎么参与</th><th background-color="light-gray">原因</th></tr></thead>
+  <tbody>
+    <tr><td>手动调积分</td><td>需要设计稿</td><td>直接改会员资产；复核、原因、上限都没定。</td></tr>
+    <tr><td>积分规则配置</td><td>需要设计稿</td><td>改规则影响全部会员，要有影响预览和二次确认。</td></tr>
+    <tr><td>会员积分详情</td><td>需要设计稿</td><td>敏感字段展示未定；要放调积分入口和变更记录。</td></tr>
+    <tr><td>积分流水查询</td><td>按现有样式出</td><td>只读列表，和现有订单流水页结构一致。</td></tr>
+  </tbody>
+</table>
+
+<h1>P1：出设计稿时一起定（8 项）</h1>
+<table>
+  <colgroup><col width="40"/><col width="460"/><col width="240"/></colgroup>
+  <thead><tr><th background-color="light-gray">#</th><th background-color="light-gray">缺什么</th><th background-color="light-gray">影响</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>使用者只写了「客服」，运营、财务各看什么没写</td><td>列表默认列、详情信息优先级</td></tr>
+    <tr><td>2</td><td>没有数据量（每天手动调积分多少笔、流水量级）</td><td>列表形式、是否要批量</td></tr>
+    <tr><td>3</td><td>调积分提交前没有预览（调整前后余额）</td><td>提交确认</td></tr>
+    <tr><td>4</td><td>调积分要不要填原因、原因是选项还是自由填写没写</td><td>表单字段</td></tr>
+    <tr><td>5</td><td>提交后去哪（回详情 / 回列表）没写</td><td>表单提交后的行为</td></tr>
+    <tr><td>6</td><td>失败怎么提示没写（余额不足、会员已注销）</td><td>字段报错位置</td></tr>
+    <tr><td>7</td><td>原型有「批量导入调整」按钮，正文没定义</td><td>是否要做批量</td></tr>
+    <tr><td>8</td><td>积分变更没有操作记录入口</td><td>详情是否要「变更记录」</td></tr>
+  </tbody>
+</table>
+
+<h1>P2：上线后可以再改（3 项）</h1>
+<ul>
+  <li>前端校验时机没写：调整数量必须是整数、单次上限、扣减不能超过余额。</li>
+  <li>原型示例数据和 PRD 口径不一致（原型 1 积分 = 0.1 元，PRD 写 1 积分 = 0.01 元）；设计稿以 PRD 为准。</li>
+  <li>PRD 没写迭代，无法和 Meegle 的 2026.12.07 核对。</li>
+</ul>
+
+<h1>检查明细</h1>
+<table>
+  <colgroup><col width="180"/><col width="80"/><col width="480"/></colgroup>
+  <thead><tr><th background-color="light-gray">检查项</th><th background-color="light-gray">结论</th><th background-color="light-gray">依据</th></tr></thead>
+  <tbody>
+    <tr><td>谁在用</td><td>⚠️</td><td>§2 只有「客服」泛称</td></tr>
+    <tr><td>数据量</td><td>❌</td><td>未找到业务量描述</td></tr>
+    <tr><td>端到端任务流程</td><td>⚠️</td><td>§5 有调积分，但没有从工单到调积分的路径</td></tr>
+    <tr><td>提交前确认或预览</td><td>❌</td><td>调积分、改规则均未写</td></tr>
+    <tr><td>复核审批</td><td>❌</td><td>未找到；涉及资金</td></tr>
+    <tr><td>权限</td><td>⚠️</td><td>手机号查看权限前后矛盾</td></tr>
+    <tr><td>成功后去哪</td><td>❌</td><td>未写</td></tr>
+    <tr><td>失败怎么提示</td><td>❌</td><td>未写</td></tr>
+    <tr><td>正文有、原型缺</td><td>⚠️</td><td>变更记录</td></tr>
+    <tr><td>原型有、正文未定义</td><td>❌</td><td>批量导入、「立即对全部会员生效」开关</td></tr>
+    <tr><td>矛盾与悬空引用</td><td>❌</td><td>过期规则生效范围、手机号展示</td></tr>
+    <tr><td>处理结果能否追溯</td><td>❌</td><td>无变更记录界面</td></tr>
+  </tbody>
+</table>
