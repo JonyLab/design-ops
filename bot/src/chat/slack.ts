@@ -130,6 +130,20 @@ export function createSlack(): Messenger {
       const u = r?.user;
       return u?.id ? { id: u.id, name: u.profile?.display_name || u.real_name || undefined } : undefined;
     },
+    async listPeople() {
+      const out: { name: string; email: string; title: string }[] = [];
+      let cursor: string | undefined;
+      do {
+        const r = await client.users.list({ limit: 200, cursor });
+        for (const u of r.members ?? []) {
+          const email = u.profile?.email;
+          if (u.deleted || u.is_bot || u.is_app_user || !email) continue;
+          out.push({ name: u.profile?.real_name || u.real_name || u.name || email, email, title: u.profile?.title ?? "" });
+        }
+        cursor = r.response_metadata?.next_cursor || undefined;
+      } while (cursor);
+      return out;
+    },
     async dm(userId) {
       const r = await client.conversations.open({ users: userId });
       if (!r.channel?.id) throw new Error("打不开私信");

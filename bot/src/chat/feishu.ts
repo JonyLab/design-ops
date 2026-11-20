@@ -152,6 +152,26 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
       const u = await client.contact.user.get({ path: { user_id: id }, params: { user_id_type: "open_id" } }).catch(() => undefined);
       return { id, name: u?.data?.user?.name ?? undefined };
     },
+    async listPeople() {
+      // 按部门遍历通讯录（需要通讯录部门、用户基本信息和邮箱的读权限，见 docs/feishu-setup.md）；拿不到就返回空，转交时手填邮箱
+      const out: { name: string; email: string; title: string }[] = [];
+      try {
+        const depts = ["0"];
+        for await (const page of await client.contact.department.childrenWithIterator({ path: { department_id: "0" }, params: { fetch_child: true, page_size: 50 } }))
+          for (const d of page?.items ?? []) if (d.open_department_id) depts.push(d.open_department_id);
+        const seen = new Set<string>();
+        for (const dep of depts)
+          for await (const page of await client.contact.user.findByDepartmentWithIterator({ params: { department_id: dep, page_size: 50 } }))
+            for (const u of page?.items ?? []) {
+              if (!u.email || seen.has(u.email)) continue;
+              seen.add(u.email);
+              out.push({ name: u.name ?? u.email, email: u.email, title: u.job_title ?? "" });
+            }
+      } catch (err) {
+        console.error("[feishu] 读通讯录失败，转交时只能手填邮箱", err);
+      }
+      return out;
+    },
     async dm(userId) {
       // 飞书直接按 open_id 发私聊，不用先开会话
       return userId;

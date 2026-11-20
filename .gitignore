@@ -2,3 +2,4 @@ node_modules/
 bot/logs/
 .DS_Store
 config.env
+evals/prd-review/runs/

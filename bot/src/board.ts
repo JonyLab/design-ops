@@ -8,6 +8,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { chat } from "./chat";
 import { BASE, REPLIES, isTest, loadState, meegleUrl, readShadow } from "./store";
+import { KIND_LABEL } from "./corrections";
+import { computeAccuracy, computeMetrics, computeTargets, type Tile } from "./metrics";
+import { computeDelegation, DECISION_LABEL, READY_N, READY_RATE } from "./decisions";
+import { syncStatus } from "./sync";
 import type { DraftEntry, MsgRef, Postpone, ReqEntry, State } from "./types";
 import { pageState } from "./ui";
 
@@ -20,6 +24,7 @@ export type BoardActions = {
   permalink(ref: MsgRef): Promise<string | undefined>;
   nudgePreview(wid: string): Promise<{ to: string; text: string }>;
   resendPreview(wid: string): Promise<{ to: string; text: string }>;
+  sendPmPreview(wid: string): Promise<{ to: string; text: string }>;
   draftPlan(wid: string): Promise<{
     legacy: boolean;
     onlyUnlocked?: boolean;
@@ -28,17 +33,18 @@ export type BoardActions = {
     skip: string[];
     noDev: string[];
   }>;
+  searchPeople(q: string): Promise<{ name: string; email: string; title: string }[]>;
   run(act: string, arg: string, text?: string): Promise<string>;
 };
 
-type Lane = "me" | "pm" | "ai" | "done" | "parked" | "later";
+type Lane = "me" | "pm" | "ai" | "done" | "parked" | "later" | "handed";
 type Tone = "accent" | "warn" | "danger" | "calm" | "ok" | "mute" | "run";
 type Btn = {
   label: string;
   act?: string;
   arg?: string;
   href?: string;
-  dialog?: "nudge" | "redo" | "draft" | "resend" | "link" | "linkdone" | "postpone";
+  dialog?: "nudge" | "redo" | "draft" | "resend" | "link" | "linkdone" | "postpone" | "sendpm" | "setsched" | "handoff" | "passreview" | "changes" | "sharereview";
   confirm?: string;
   primary?: boolean;
   disabled?: boolean;
@@ -84,6 +90,17 @@ type Card = {
   remaining?: number;
   drafted?: boolean;
   postpone?: Postpone;
+  /** 排期冲突：和别的排期重叠的日子、排期里请假的天数、比截止晚几天 */
+  conflict?: { overlaps: { name: string; days: string[] }[]; leave: number; late: number; deadlineLabel?: string };
+  /** 出好的稿子，卡片上显示成附件 */
+  attach?: { url?: string; pages: number; at?: Date; shots: number; job: string; where: string };
+  /** Meegle 编号（手工加的需求从 state.json 的 meegle_id 来） */
+  meegleId?: string;
+  /** 你定的设计排期（卡片上设置，或建议排期填进 Meegle 的） */
+  mySched?: NonNullable<State["sched_writes"]>[string];
+  /** Meegle 当前进行中的节点（预审任务每次运行时记下） */
+  nodes?: { name: string; since?: string }[];
+  nodesAt?: string;
 };
 const STEPS = ["预审", "问产品", "产品答复", "出稿", "快审", "过稿"];
 
@@ -235,7 +252,14 @@ function effortOf(c: Cells, drafted: boolean): { days: number; text: string } {
   return { days, text: `${parts}${drafted ? "（AI 已出稿，只算挑方向、细化、过稿）" : ""}` };
 }
 const shiftDay = (ymd: string, n: number) => new Date(Date.parse(`${ymd}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
-const isWorkday = (ymd: string) => { const w = new Date(`${ymd}T00:00:00Z`).getUTCDay(); return w !== 0 && w !== 6; };
+const isWeekend = (ymd: string) => { const w = new Date(`${ymd}T00:00:00Z`).getUTCDay(); return w === 0 || w === 6; };
+/** 请假的日子（每次读数据时刷新）：日期 → 备注 */
+let LEAVE = new Map<string, string>();
+function loadLeaves(s: State) {
+  LEAVE = new Map();
+  for (const l of s.leaves ?? []) for (let d = l.start; d <= l.end; d = shiftDay(d, 1)) LEAVE.set(d, l.note ?? "");
+}
+const isWorkday = (ymd: string) => !isWeekend(ymd) && !LEAVE.has(ymd);
 /** 从 ymd 起（含当天，非工作日往后挪）数第 n 个工作日之后的那天；n=0 就是第一个工作日 */
 function workdayAfter(ymd: string, n: number): string {
   let d = ymd;
@@ -257,6 +281,280 @@ function fitIteration(end: string, after: string | undefined, deep: boolean): st
   return iterAt(40);
 }
 
+// ---- 建议排期：按截止日先后，把手上的需求一条条排进你的工作日 ----
+export type SuggestItem = {
+  id: string;
+  name: string;
+  lane: Lane;
+  order: number;
+  start: string;
+  end: string;
+  days: number;
+  deadline?: string;
+  deadlineLabel?: string;
+  /** ok 按时 / tight 偏紧（1 天内）/ late 赶不上 / overdue 截止已过 / free 没有截止 */
+  fit: "ok" | "tight" | "late" | "overdue" | "free";
+  lateDays: number;
+  blocked: boolean;
+  devStarted: boolean;
+  advice: string;
+  /** postpone：建议往后排；degrade：建议降级或先出不卡的页 */
+  action?: "postpone" | "degrade" | "meegle";
+  toIteration?: string;
+  meegle?: { start: string; end: string; status: string };
+  manual?: boolean;
+  /** 已定排期的来源：看板上手动定的，或 Meegle「UI/UX 设计」节点已排的 */
+  plannedFrom?: "manual" | "meegle";
+};
+export type SuggestPlan = { items: SuggestItem[]; totalDays: number; finish?: string; lateCount: number; today: string };
+/** 假设产品几个工作日内答复卡住的 P0 */
+const ANSWER_DAYS = 3;
+export function suggestPlan(cards: Card[], writes: State["sched_writes"] = {}): SuggestPlan {
+  const today = todayYmd();
+  const active = cards.filter((c) => ["me", "pm", "ai"].includes(c.lane));
+  // 已定的设计期：你在看板上手动定的优先；没有时用 Meegle「UI/UX 设计」节点已排的计划起止（团队已经排好，不再另行建议）
+  const planned = (c: Card) => {
+    const w = writes?.[c.id];
+    if (w?.manual) return { ...w, from: "manual" as const };
+    const my = c.sched?.my;
+    if (my?.start && my.end && my.end >= today) {
+      let days = 0;
+      for (let d = my.start; d <= my.end; d = shiftDay(d, 1)) if (isWorkday(d)) days++;
+      return { start: my.start, end: my.end, days: Math.max(1, days), meegle: "done", manual: true, from: "meegle" as const };
+    }
+    return undefined;
+  };
+  // 已定排期占着的日子，和请假一样不能再排别的需求
+  const taken = new Set<string>();
+  for (const c of active) {
+    const w = planned(c);
+    if (w) for (let d = w.start; d <= w.end; d = shiftDay(d, 1)) taken.add(d);
+  }
+  // 能排活的工作日：跳过周末、请假、手动排期占用的日子
+  const free: string[] = [];
+  for (let d = workdayAfter(today, 0); free.length < 400; d = shiftDay(d, 1)) if (isWorkday(d) && !taken.has(d)) free.push(d);
+  const at = (u: number) => free[Math.min(free.length - 1, Math.max(0, Math.floor(u + 1e-9)))];
+  const rows = active.map((c) => {
+    const marks = c.sched ? keyMarks(c.sched) : [];
+    const last = [...marks].sort((a, b) => a.date.localeCompare(b.date)).pop();
+    // 截止日优先级：预审算出的截止节点 > 研发开工日前一天 > Meegle 上「UI/UX 设计」节点的计划结束日
+    // （手动加入、长周期跨迭代的需求常常只有最后这个，按迭代倒推会失真）
+    const myEnd = c.sched?.my?.end;
+    const deadline = last?.date ?? (c.sched?.start ? shiftDay(c.sched.start, -1) : myEnd);
+    const blocked = c.p0.some((p) => !p.answer) && !c.drafted;
+    const devStarted = !!c.sched?.start && c.sched.start <= today;
+    return { c, deadline, deadlineLabel: last?.label ?? (c.sched?.start ? "研发开工前" : myEnd ? "Meegle 设计排期" : undefined), blocked, devStarted, days: Math.max(0.5, c.remaining ?? 1) };
+  });
+  // 截止早的先做；同一天截止：AI 已出稿的（快审快）、研发已开工的在前，再按工作量小的在前；没有截止的最后
+  rows.sort(
+    (a, b) =>
+      (a.deadline ?? "9999").localeCompare(b.deadline ?? "9999") ||
+      Number(!!b.c.drafted) - Number(!!a.c.drafted) ||
+      Number(b.devStarted) - Number(a.devStarted) ||
+      a.days - b.days,
+  );
+  let cursor = 0;
+  const items: SuggestItem[] = rows.map((r, i) => {
+    const fixed = planned(r.c);
+    let start: string, end: string;
+    if (fixed) {
+      // 你手动定的：照你的日期，不占后面需求的排序位置
+      start = fixed.start;
+      end = fixed.end;
+    } else {
+      const earliest = r.blocked ? ANSWER_DAYS : 0;
+      const startU = Math.max(cursor, earliest);
+      const endU = startU + r.days;
+      cursor = endU;
+      start = at(startU);
+      end = at(Math.ceil(endU) - 1);
+    }
+    let fit: SuggestItem["fit"] = "free";
+    let lateDays = 0;
+    if (r.deadline) {
+      if (r.deadline < today) { fit = "overdue"; lateDays = dayDiff(end) - dayDiff(r.deadline); }
+      else if (end > r.deadline) { fit = "late"; lateDays = Math.round((Date.parse(end) - Date.parse(r.deadline)) / 86_400_000); }
+      else fit = workdayAfter(end, 1) > r.deadline ? "tight" : "ok";
+    }
+    // 设计期和截止日都取自 Meegle 同一个排期时不自比
+    if (fixed?.from === "meegle" && r.deadlineLabel === "Meegle 设计排期") { fit = "free"; lateDays = 0; }
+    let advice = "";
+    let action: SuggestItem["action"];
+    let toIteration: string | undefined;
+    if (fit === "late" || fit === "overdue") {
+      if (r.devStarted) {
+        advice = "研发已开工：建议降级处理，或先出不卡的页、深度介入页晚进研发";
+        action = "degrade";
+      } else {
+        toIteration = fitIteration(end, r.c.sched?.iteration, (r.c.cells?.deep ?? 0) > 0);
+        advice = `建议往后排到 ${md(toIteration)} 迭代`;
+        action = "postpone";
+      }
+    } else {
+      advice =
+        fit === "tight" ? "排得上，但只剩不到 1 天余量" : fit === "free" ? (r.c.sched?.iteration ? `已定 ${md(r.c.sched.iteration)} 迭代，但还没算出截止日（缺研发开工日和设计排期），排在最后` : "还没定迭代和截止日，排在最后") : `赶得上，离截止还有 ${Math.max(0, Math.round((Date.parse(r.deadline!) - Date.parse(end)) / 86_400_000))} 天余量`;
+      if (/^\d+$/.test(r.c.id) || r.c.id.startsWith("demo-") || r.c.meegleId) action = "meegle";
+    }
+    if (r.blocked && !fixed) advice += `（先等产品答复，按 ${ANSWER_DAYS} 个工作日估）`;
+    if (fixed) {
+      let off = 0;
+      for (let d = fixed.start; d <= fixed.end; d = shiftDay(d, 1)) if (LEAVE.has(d) && !isWeekend(d)) off++;
+      const who = fixed.from === "meegle" ? "团队已在 Meegle「UI/UX 设计」节点排好，照这个来" : "你定的排期";
+      advice = (fit === "free" ? who : `${who} · ${advice}`) + (off ? `（中间有 ${off} 天请假）` : "");
+    }
+    const w = writes?.[r.c.id];
+    return {
+      id: r.c.id, name: r.c.name, lane: r.c.lane, order: i + 1, start, end, days: fixed?.days ?? r.days,
+      deadline: r.deadline, deadlineLabel: r.deadlineLabel, fit, lateDays, blocked: r.blocked, devStarted: r.devStarted,
+      advice, action: fixed && action === "meegle" && fixed.meegle !== "local" ? undefined : action, toIteration, manual: !!fixed, ...(fixed ? { plannedFrom: fixed.from } : {}),
+      ...(w ? { meegle: { start: w.start, end: w.end, status: w.meegle } } : {}),
+    };
+  });
+  return {
+    items,
+    totalDays: Math.ceil(rows.reduce((a, r) => a + r.days, 0) * 2) / 2,
+    finish: items.length ? items[items.length - 1].end : undefined,
+    lateCount: items.filter((x) => x.fit === "late" || x.fit === "overdue").length,
+    today,
+  };
+}
+/** 给机器人用：某一条需求现在的建议排期 */
+export function suggestFor(wid: string): SuggestItem | undefined {
+  const { cards } = buildCards();
+  return suggestPlan(cards.filter((c) => !c.test || c.id === wid), loadState().sched_writes).items.find((x) => x.id === wid);
+}
+// ---- 下个迭代的排期提醒：开工前 10 个工作日该排了；之后出现新情况再提醒 ----
+export type ReviewNudge = {
+  iteration: string;
+  start: string;
+  reviewBy: string;
+  workdaysLeft: number;
+  itemIds: string[];
+  reasons: { key: string; text: string; names: string[] }[];
+};
+const REVIEW_AHEAD = 10;
+export function reviewNudge(): ReviewNudge | undefined {
+  const { cards: all } = buildCards();
+  const cards = all.filter((c) => !c.test);
+  computeConflicts(cards);
+  const st = loadState();
+  const today = todayYmd();
+  // 下一个还没开工的迭代：开工日 = 上一个迭代发版后一天
+  let k = -6;
+  while (shiftDay(iterAt(k - 1), 1) <= today && k < 60) k++;
+  const iteration = iterAt(k);
+  const start = shiftDay(iterAt(k - 1), 1);
+  let reviewBy = start;
+  for (let n = 0; n < REVIEW_AHEAD; ) { reviewBy = shiftDay(reviewBy, -1); if (isWorkday(reviewBy)) n++; }
+  let workdaysLeft = 0;
+  for (let d = today; d < start; d = shiftDay(d, 1)) if (isWorkday(d)) workdaysLeft++;
+  const inIter = cards.filter((c) => ["me", "pm", "ai"].includes(c.lane) && c.sched?.iteration === iteration);
+  const postponedIn = cards.filter((c) => c.lane === "later" && c.postpone?.to_iteration === iteration);
+  const ack = st.sched_reviews?.[iteration];
+  const since = ack ? Date.parse(ack.at) : 0;
+  const reasons: ReviewNudge["reasons"] = [];
+  const add = (key: string, text: string, list: Card[] = []) => reasons.push({ key, text, names: list.map((c) => c.name) });
+  if (today >= reviewBy && (!ack || ack.at.slice(0, 10) < reviewBy)) add("due", `离开工（${md(start)}）还有 ${workdaysLeft} 个工作日`);
+  if (ack) {
+    const fresh = inIter.filter((c) => !ack.ids.includes(c.id));
+    if (fresh.length) add("new", `新进 ${fresh.length} 条`, fresh);
+    const pin = postponedIn.filter((c) => Date.parse(c.postpone!.at) > since && !ack.ids.includes(c.id));
+    if (pin.length) add("postponed", `往后排进来 ${pin.length} 条`, pin);
+    const redo = inIter.filter((c) => Object.values(st.drafts ?? {}).some((d) => d.job.work_item_id === c.id && d.job.redo_of && Date.parse(d.job.created_at) > since));
+    if (redo.length) add("redo", `重出 ${redo.length} 条`, redo);
+    const lv = (st.leaves ?? []).filter((l) => Date.parse(l.at) > since && l.end >= today && l.start < start);
+    if (lv.length) add("leave", `新登记请假 ${lv.length} 段`);
+  } else if (postponedIn.length && today >= reviewBy) {
+    add("postponed", `往后排进来 ${postponedIn.length} 条`, postponedIn);
+  }
+  const stuck = inIter.filter((c) => c.lane === "pm" && c.since && days(c.since) >= 3);
+  if (stuck.length) add("stuck", `${stuck.length} 条等产品答复超过 3 天`, stuck);
+  const clash = [...inIter, ...postponedIn].filter((c) => c.conflict);
+  if (clash.length) add("clash", `排期冲突 ${clash.length} 处`, clash);
+  return { iteration, start, reviewBy, workdaysLeft, itemIds: [...inIter, ...postponedIn].map((c) => c.id), reasons };
+}
+
+export function suggestAll(): SuggestItem[] {
+  const { cards } = buildCards();
+  return suggestPlan(cards.filter((c) => !c.test), loadState().sched_writes).items;
+}
+
+export function schedPlan(wid: string) {
+  const { cards } = buildCards();
+  const c = cards.find((x) => x.id === wid);
+  if (!c) throw new Error("找不到这条需求");
+  const st = loadState();
+  const item = suggestPlan(cards.filter((x) => !x.test || x.id === wid), st.sched_writes).items.find((x) => x.id === wid);
+  const cur = st.sched_writes?.[wid];
+  const eff = effortOf(c.cells ?? { deep: 0, down: 0, light: 0, none: 0, known: false, pages: [] }, !!c.drafted);
+  return {
+    name: c.name,
+    start: cur?.start ?? item?.start ?? workdayAfter(todayYmd(), 0),
+    end: cur?.end ?? item?.end ?? workdayAfter(todayYmd(), Math.max(0, Math.ceil(eff.days) - 1)),
+    suggested: item && !item.manual ? { start: item.start, end: item.end } : undefined,
+    deadline: item?.deadline,
+    deadlineLabel: item?.deadlineLabel,
+    effort: eff.days,
+    effortText: eff.text,
+    current: cur ? { start: cur.start, end: cur.end, meegle: cur.meegle } : undefined,
+    leaveDates: [...LEAVE.keys()],
+    others: windowsOf(cards).filter((w) => w.id !== wid),
+    meegleOk: /^\d+$/.test(wid) || /^\d+$/.test(String((readShadow()?.items[wid] as Record<string, any> | undefined)?.meegle_id ?? "")),
+  };
+}
+
+export function handoffPlan(wid: string) {
+  const { cards } = buildCards();
+  const c = cards.find((x) => x.id === wid);
+  if (!c) throw new Error("找不到这条需求");
+  const st = loadState();
+  const open = c.p0.filter((p) => !p.answer).map((p) => p.short);
+  const answered = c.p0.filter((p) => p.answer).map((p) => `${p.short} → ${p.answer}`);
+  const link = (label: string) => c.links.find((l) => l.label === label)?.url;
+  const lines = [
+    `Hi，「${c.name}」的设计转给你接手啦，交接一下现在的情况：`,
+    `• 现在：${c.status}${c.sched?.iteration ? ` · ${md(c.sched.iteration)} 迭代` : ""}${c.cells?.known ? ` · ${triageText(c.cells)}` : ""}`,
+    open.length ? `• 还没定的 P0：${open.join("、")}${c.pm ? `（产品 ${c.pm}）` : ""}` : "",
+    answered.length ? `• 产品已经答复：${answered.join("；")}` : "",
+    c.mySched ? `• 我排的设计期：${md(c.mySched.start)}～${md(c.mySched.end)}` : "",
+    c.attach?.url ? `• AI 出的稿子：${c.attach.url}` : "",
+    ["预审详情", "产品版", "PRD", "Meegle"].map((l) => (link(l) ? `${l}：${link(l)}` : "")).filter(Boolean).map((x) => `• ${x}`).join("\n"),
+    "有不清楚的随时找我～",
+  ].filter(Boolean);
+  return { name: c.name, text: lines.join("\n"), designers: st.designers ?? [], meegleOk: !!(/^\d+$/.test(wid) || c.meegleId) };
+}
+
+/** 「发给产品研发看」弹框的默认值：收件人默认这条的产品，消息带分享页和链接 */
+export function reviewSharePlan(jobId: string) {
+  const st = loadState();
+  const d = st.drafts?.[jobId];
+  if (!d) throw new Error("找不到这份稿子");
+  const wid = d.job.work_item_id;
+  const { cards } = buildCards();
+  const c = cards.find((x) => x.id === wid);
+  if (!c) throw new Error("找不到这条需求");
+  const it = (readShadow()?.items[wid] ?? {}) as Record<string, any>;
+  const pmEmail = String(it.pm_email ?? Object.values(st.requests ?? {}).find((r) => r.req.work_item_id === wid)?.req.pm_email ?? "");
+  const link = (label: string) => c.links.find((l) => l.label === label)?.url;
+  const lines = [
+    `Hi，「${c.name}」的设计稿出好了，想约个时间一起过一下：`,
+    c.attach?.url ? `• 分享页：${c.attach.url}${c.attach.pages ? `（${c.attach.pages} 页）` : ""}` : "",
+    c.desc ? `• 重点看：${c.desc}` : "",
+    ["PRD", "Meegle"].map((l) => (link(l) ? `• ${l}：${link(l)}` : "")).filter(Boolean).join("\n"),
+    "有意见可以直接回我，或者约个时间一起过～",
+  ].filter(Boolean);
+  const to = pmEmail ? [{ name: c.pm ?? pmEmail.split("@")[0], email: pmEmail, title: "产品" }] : [];
+  return { name: c.name, text: lines.join("\n"), to, noShare: !c.attach?.url };
+}
+
+function syncTip(): string {
+  const st = syncStatus();
+  if (st.running) return "正在同步 Meegle…";
+  const base = "刷新：马上检查出稿、产品答复，并在后台重新拉取 Meegle 的当前节点、迭代、设计排期（约 1～3 分钟）";
+  if (!st.last) return base;
+  return `${base}。上次同步 ${hm(new Date(st.last.at))}${st.last.failed ? `，${st.last.failed} 条没拉到` : ""}`;
+}
+
 export type PostponePlan = {
   name: string;
   from?: string;
@@ -271,7 +569,7 @@ export type PostponePlan = {
   pm?: string;
 };
 /** 「往后排」弹框的默认值：排在你手上其他需求之后 */
-export function postponePlan(wid: string): PostponePlan {
+export function postponePlan(wid: string, override?: { start?: string; end?: string }): PostponePlan {
   const { cards } = buildCards();
   const c = cards.find((x) => x.id === wid);
   if (!c) throw new Error("找不到这条需求");
@@ -286,16 +584,23 @@ export function postponePlan(wid: string): PostponePlan {
   const start = workdayAfter(shiftDay(today, 1), Math.ceil(loadDays));
   const end = workdayAfter(start, Math.max(0, Math.ceil(eff.days) - 1));
   const from = c.sched?.iteration;
+  const ymd = /^\d{4}-\d{2}-\d{2}$/;
+  if (override?.start && override.end && ymd.test(override.start) && ymd.test(override.end) && override.end >= override.start) {
+    return finishPlan(c, others.length, loadDays, eff, override.start, override.end, from);
+  }
+  return finishPlan(c, others.length, loadDays, eff, start, end, from);
+}
+function finishPlan(c: Card, loadCount: number, loadDays: number, eff: { days: number; text: string }, start: string, end: string, from?: string): PostponePlan {
   const to = fitIteration(end, from, (c.cells?.deep ?? 0) > 0);
   const cn = (x: string) => `${Number(x.slice(5, 7))} 月 ${Number(x.slice(8, 10))} 日`;
   const comment = [
     `【设计排期调整】这条需求的设计${from ? `在 ${from.replace(/-/g, ".")} 迭代` : "这个迭代"}排不下了，需要往后推。`,
-    `- 原因：设计手上同期还有 ${others.length} 条需求，约 ${loadDays} 个工作日`,
+    `- 原因：设计手上同期还有 ${loadCount} 条需求，约 ${loadDays} 个工作日`,
     `- 预估设计排期：${cn(start)} ～ ${cn(end)}（约 ${eff.days} 个工作日）`,
     `- 建议跟 ${to.replace(/-/g, ".")} 迭代，前端开工前完成过稿`,
     "如果必须本迭代上线，或者优先级要调整，请在这里回复，我再重新排。",
   ].join("\n");
-  return { name: c.name, from, loadDays, loadCount: others.length, days: eff.days, effortText: eff.text, start, end, to, comment, pm: c.pm };
+  return { name: c.name, from, loadDays, loadCount, days: eff.days, effortText: eff.text, start, end, to, comment, pm: c.pm };
 }
 const dayDiff = (d: string) => Math.round((Date.parse(d) - Date.parse(todayYmd())) / 86_400_000);
 const md = (d: string) => `${Number(d.slice(5, 7))}.${d.slice(8, 10)}`;
@@ -335,11 +640,22 @@ function shareBtn(s: State, d: DraftEntry, c: Card): Btn[] {
   if (last?.status === "failed") c.extra.push(`上次分享页没生成：${last.error ?? "原因不明"}`);
   return [{ label: "生成分享页", act: "share", arg: d.job.id }];
 }
+function attachOf(d: DraftEntry, url?: string): NonNullable<Card["attach"]> {
+  return {
+    url,
+    pages: d.result?.pages?.length || d.job.pages.length,
+    at: parseTime(d.result?.finished_at) ?? parseTime(d.job.created_at),
+    shots: Math.min((d.result?.screenshots ?? []).length, 6),
+    job: d.job.id,
+    where: url ? (d.result?.canvas_url ? "Claude Design 分享页" : "分享页") : d.result?.preview?.steps ? "本机预览" : "截图",
+  };
+}
 const slack = (ref: MsgRef | undefined, label: string, primary = false): Btn[] =>
   ref ? [{ label, href: `/go?c=${encodeURIComponent(ref.channel)}&t=${encodeURIComponent(ref.ts)}`, primary }] : [];
 
 function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
   const s = loadState();
+  loadLeaves(s);
   const shadow = readShadow();
   // 机器人排队还没写进 state.json 的修改（定时任务在跑时）也算上
   const items: Record<string, Record<string, any>> = structuredClone(shadow?.items ?? {});
@@ -391,7 +707,8 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
     add("预审详情", r?.links.report_doc ?? it.report_doc_url);
     add("产品版", r?.links.pm_doc ?? it.pm_doc_url);
     add("PRD", r?.links.prd ?? it.prd_url);
-    add("Meegle", r?.links.meegle ?? meegleUrl(id));
+    const mid = /^\d+$/.test(id) ? id : typeof it.meegle_id === "string" ? it.meegle_id : undefined;
+    add("Meegle", r?.links.meegle ?? (mid ? meegleUrl(mid) : undefined));
 
     const c: Card = {
       id,
@@ -425,11 +742,23 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
     /** 机器人上线前预审的需求，Slack 里没有带按钮的消息，先重新预审 */
 
     const pp = s.postpones?.[id];
-    if (it.no_design || rv?.no_design) {
+    const ho = s.handoffs?.[id];
+    if (ho) {
+      const mState: Record<string, string> = { queued: "Meegle 正在改", done: "Meegle 已改成 TA", failed: `Meegle 没改上${ho.meegle_error ? `：${ho.meegle_error}` : ""}`, skip: "没改 Meegle" };
+      Object.assign(c, {
+        lane: "handed", status: `已转给 ${ho.to_name}`, tone: "mute",
+        hint: `${hm(new Date(ho.at))} 转给 ${ho.to_name}（${ho.to_email}）· ${ho.slack === "sent" ? "已私信交接信息" : ho.slack === "failed" ? "私信没发出去" : "没私信"} · ${mState[ho.meegle]}`,
+      });
+      c.acts.push({ label: "收回", act: "unhandoff", arg: id, confirm: "收回到你的看板？Meegle 上的 UI & UX 角色不会自动改回来。", tip: "收回到你的看板；Meegle 上的角色不会自动改回来" });
+    } else if (it.no_design || rv?.no_design) {
       Object.assign(c, { lane: "parked", status: "不需要设计", tone: "mute", step: 0 });
       c.acts.push({ label: "恢复", act: "undesign", arg: id });
     } else if (pp) {
-      Object.assign(c, { lane: "later", status: "已往后排", tone: "mute", postpone: pp });
+      const mState: Record<string, string> = { queued: "Meegle 正在写", done: "已写进 Meegle", failed: `Meegle 没写上${pp.meegle_error ? `：${pp.meegle_error}` : ""}`, skip: "没写 Meegle" };
+      Object.assign(c, {
+        lane: "later", status: "已往后排", tone: "mute", postpone: pp,
+        hint: `排到 ${pp.to_iteration ? md(pp.to_iteration) : "下个"} 迭代，预估设计 ${md(pp.start)}～${md(pp.end)}（${pp.days} 天）· ${mState[pp.meegle]}`,
+      });
       c.acts.push({ label: "恢复", act: "unpostpone", arg: id, tip: "恢复到本迭代处理；Meegle 上的评论和排期不会自动撤回，需要的话自己改" });
     } else if (d) {
       const created = parseTime(d.job.created_at);
@@ -475,6 +804,7 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
           c.checks = Object.entries(d.result?.checks ?? {}).map(([k, v]) => `${k === "lint" ? "lint" : "设计规范检查"}：${v}`);
           c.acts.push({ label: "快审通过", act: "approve", arg: d.job.id, primary: true }, { label: "重出", dialog: "redo", arg: d.job.id });
           const previewUrl = d.result?.preview?.url ?? d.result?.share_url;
+          c.attach = attachOf(d, previewUrl);
           if (previewUrl) c.acts.push({ label: "打开预览", href: previewUrl });
           else {
             c.acts.push(...shareBtn(s, d, c));
@@ -500,9 +830,19 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
             step: finishedAll ? 7 : 6,
             next: finishedAll ? undefined : d.job.branch,
           });
-          if (d.result?.preview?.url ?? d.result?.share_url) c.acts.push({ label: "打开预览", href: (d.result?.preview?.url ?? d.result?.share_url)! });
-          else c.acts.push(...shareBtn(s, d, c));
-          c.acts.push(...claudeBtn(d));
+          c.attach = attachOf(d, d.result?.preview?.url ?? d.result?.share_url);
+          if (finishedAll) {
+            // 过完稿只留看稿；分享页还没有的给个补的入口
+            if (!c.attach.url) c.menu.push(...shareBtn(s, d, c));
+            if (d.passed_by === "meegle") c.hint = "Meegle「UI/UX 设计」节点走完，自动转成已完成";
+            break;
+          }
+          const shared = d.review_shares?.filter((x) => x.to.length).at(-1);
+          if (shared) c.extra.push(`${ago(new Date(shared.at))}前发给 ${shared.to.join("、")} 看过`);
+          c.acts.push({ label: "过稿要改", dialog: "changes", arg: d.job.id }, { label: "过稿通过", dialog: "passreview", arg: d.job.id, primary: true });
+          if (!c.attach.url) c.menu.push(...shareBtn(s, d, c));
+          c.menu.push({ label: shared ? "再发给产品研发看" : "发给产品研发看", dialog: "sharereview", arg: d.job.id });
+          c.menu.push(...claudeBtn(d));
           break;
         }
       }
@@ -523,12 +863,12 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
       } else {
         c.acts.push({ label: "催一下", dialog: "nudge", arg: id, primary: days(since) >= 2 }, ...slack(rv?.msg, "去 Slack"));
       }
-      if (okPages) c.menu.push({ label: `先出不卡的 ${okPages} 页`, dialog: "draft", arg: id, tip: "等产品的同时，先把没被 P0 卡住的页面出了；先列出要出哪几页，确认后才排队" });
+      if (okPages) c.menu.push({ label: `先出 ${okPages} 页`, dialog: "draft", arg: id, tip: `等产品的同时，没被 P0 卡住的 ${okPages} 页可以先出：先列出要出哪几页，确认后才排队` });
     } else if (waitingDesigner) {
       Object.assign(c, { lane: "me", status: "问题待你确认后发产品", tone: "accent", since: parseTime(r?.reviewed_at), step: 1 });
-      c.acts.push(...slack(rv?.msg ?? waitingDesigner.designer_msg, "去 Slack 发给产品", true));
-      if (!c.acts.length) c.hint = "在 Slack 里找到这条，点「发给产品」";
-      if (okPages) c.acts.push({ label: `先出不卡的 ${okPages} 页`, dialog: "draft", arg: id, tip: "等产品的同时，先把没被 P0 卡住的页面出了；先列出要出哪几页，确认后才排队" });
+      c.acts.push({ label: "发给产品", dialog: "sendpm", arg: id, primary: true });
+      if (okPages) c.acts.push({ label: `先出 ${okPages} 页`, dialog: "draft", arg: id, tip: `没被 P0 卡住的 ${okPages} 页可以先出：先列出要出哪几页，确认后才排队` });
+      c.menu.push({ label: "这次不发给产品", act: "decline_pm", arg: id, confirm: "这次的问题先不问产品？" }, ...slack(rv?.msg ?? waitingDesigner.designer_msg, "在 Slack 里看"));
     } else {
       const answered = hasAnswer;
       Object.assign(c, {
@@ -559,8 +899,10 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
 
     // ⋯ 菜单：低频操作
     if ((c.lane === "me" || c.lane === "pm") && (!d || d.status === "approved")) c.menu.unshift({ label: "关联已有的稿子", dialog: "link", arg: id });
-    if (c.lane !== "parked" && c.lane !== "done" && c.lane !== "later") {
+    if (c.lane !== "parked" && c.lane !== "done" && c.lane !== "later" && c.lane !== "handed") {
       c.menu.push(reviewBtn);
+      c.menu.unshift({ label: c.lane && s.sched_writes?.[id] ? "改排期" : "设置排期", dialog: "setsched", arg: id });
+      c.menu.push({ label: "转给其他设计师", dialog: "handoff", arg: id });
       if (c.lane !== "ai") c.menu.push({ label: "往后排", dialog: "postpone", arg: id, tip: "这个迭代排不下：估一个设计排期，在 Meegle 评论说明并填进「UI/UX 设计」排期，确认后才写" });
       c.menu.push({ label: "标记不需要设计", act: "nodesign", arg: id, confirm: "标记为不需要设计？台账会改成「暂停」，之后可以在页面底部恢复。" });
       if (rv) c.menu.push(rv.muted ? { label: "恢复私信提醒", act: "unmute", arg: id } : { label: "不再私信提醒", act: "mute", arg: id });
@@ -568,6 +910,12 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
     if (forcePending && !c.acts.some((b) => b.disabled)) c.extra.push("已安排重新预审，30 分钟内重跑");
 
     c.sched = scheduleOf(it);
+    if (s.sched_writes?.[id] && ["me", "pm", "ai"].includes(c.lane)) c.mySched = s.sched_writes[id];
+    if (typeof it.meegle_id === "string") c.meegleId = it.meegle_id;
+    if (Array.isArray(it.meegle_nodes) && it.meegle_nodes.length) {
+      c.nodes = it.meegle_nodes;
+      c.nodesAt = it.meegle_nodes_at;
+    }
     c.cells = cellsOf(r?.pages, it);
     c.drafted = !!d && ["queued", "running", "redone", "done", "approved"].includes(d.status);
     c.remaining = ["me", "pm", "ai"].includes(c.lane) ? effortOf(c.cells, c.drafted).days : 0;
@@ -764,7 +1112,18 @@ const TIPS: Record<string, string> = {
   share: "让出稿助手按稿子现在的样子截图，做分享页和可操作 demo 传到分享平台（团队内有链接就能看），不改稿子；画布稿链接不变",
   nudge: "先预览机器人写好的提醒（哪天发的、哪几处没答、答复入口），可以改，确认后才私信产品",
   redo: "写一句意见，出稿助手在原分支上按意见改结构重出",
+  passreview: "三方过稿过了：台账改「已完成」并记进周报；可以顺手在 Meegle 完成「UI/UX 设计」节点（默认不勾）",
+  changes: "过稿会上提了修改：写下意见，出稿助手接着改，改完回到「待快审」",
+  sharereview: "把分享页私信给产品、研发约过稿：默认发给这条的产品，可以加人，消息可以改，确认后才发",
   draft: "先列出这次要出哪几页、哪些不出，确认后才排队；出稿助手 10 分钟内领取，在独立分支里出，不动主分支",
+  setsched: "给这条定一个设计排期（开始、结束日期），默认按建议排期填好；可以同时填进 Meegle「UI/UX 设计」排期",
+  handoff: "转给别的设计师接手：私信 TA 交接信息（可改），可以同时把 Meegle 的 UI & UX 换成 TA；确认后才做",
+  unhandoff: "收回到你的看板；Meegle 上的角色不会自动改回来",
+  sched_review_ack: "记下这次看过了下个迭代的排期；之后有新需求、往后排进来、重出、请假、冲突这些新情况会再提醒",
+  meegle_schedule: "把建议的设计期填进 Meegle「UI/UX 设计」排期，确认后后台写，写好 Slack 告诉你；不发评论",
+  meegle_schedule_all: "把赶得上截止的需求的建议设计期一次填进 Meegle，确认后后台写；不发评论",
+  sendpm: "先预览预审准备好的问题，每条都能改、能加选项、能删掉不问；点「发给」才私信产品，产品点「逐条回复」就能答",
+  decline_pm: "这次的问题先不问产品，之后 PRD 有变化会重新预审",
   resend: "这条是旧方式发的，产品只收到文档链接、没有答复表单。补发一份带「逐条回复」表单的，先预览可改；产品答完自动回填文档和台账",
   link: "把手动让 AI 出的稿挂到这条需求上，之后能在这里快审、重出",
   linkdone: "写一句出了什么，卡片进「待快审」，Slack 收到出稿完成消息",
@@ -802,6 +1161,24 @@ function tipOf(b: Btn): string {
   return "";
 }
 
+/** ⋯ 菜单按用途分组：稿子 / 产品 / 排期与分工 / 需求 / 去别处看 */
+const MENU_GROUPS = ["稿子", "产品", "排期与分工", "需求", "去别处看"] as const;
+function menuGroup(b: Btn): number {
+  if (b.href) return b.href.startsWith("claude:") ? 0 : 4;
+  if (b.dialog && ["draft", "redo", "link", "linkdone", "passreview", "changes"].includes(b.dialog)) return 0;
+  if (b.act && ["cancel", "share", "approve", "approve_done", "retry", "redo", "link", "link_done", "draft"].includes(b.act)) return 0;
+  if (b.dialog && ["nudge", "resend", "sendpm", "sharereview"].includes(b.dialog)) return 1;
+  if (b.act === "decline_pm") return 1;
+  if (b.dialog && ["setsched", "postpone", "handoff"].includes(b.dialog)) return 2;
+  return 3;
+}
+function menuHtml(items: Btn[], inMenu: boolean): string {
+  const groups = MENU_GROUPS.map((name, i) => ({ name, items: items.filter((b) => menuGroup(b) === i) })).filter((g) => g.items.length);
+  if (groups.length < 2) return items.map((b) => btnHtml(b, inMenu)).join("");
+  return groups
+    .map((g) => `<div class="m-group" role="group" aria-label="${g.name}"><p class="m-head">${g.name}</p>${g.items.map((b) => btnHtml(b, inMenu)).join("")}</div>`)
+    .join("");
+}
 function btnHtml(b: Btn, inMenu = false): string {
   const cls = inMenu ? "item" : `btn${b.primary ? " primary" : ""}`;
   const tip = tipOf(b);
@@ -856,7 +1233,17 @@ const ICONS: Record<string, string> = {
 };
 const laneIcon = (lane: string, cls: string) =>
   `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[lane] ?? ICONS.me}</svg>`;
-function pillHtml(c: Card): string {
+/** 卡片上的短状态；全称放悬停和详情里 */
+const SHORT: [RegExp, string][] = [
+  [/待快审/, "待快审"],
+  [/待你确认后发产品|待发给产品/, "待发产品"],
+  [/可以出稿/, "可出稿"],
+  [/^等产品回复/, "等答复"],
+  [/按意见重出/, "重出中"],
+  [/排队等出稿/, "排队中"],
+];
+const shortStatus = (t: string) => SHORT.find(([re]) => re.test(t))?.[1] ?? t;
+function pillHtml(c: Card, short = false): string {
   const icon =
     c.busy === "running" ? '<i class="spin" aria-hidden="true"></i>'
     : c.busy === "queued" ? '<i class="pulse" aria-hidden="true"></i>'
@@ -870,7 +1257,9 @@ function pillHtml(c: Card): string {
       ? `<span class="t" data-live="${c.since.toISOString()}">${esc(clock(c.since))}</span>`
       : `<span class="t" data-tip="${esc(hm(c.since))} 起">${esc(ago(c.since))}${c.lane === "done" ? "前" : ""}</span>`;
   }
-  return `<span class="pill">${icon}<span>${esc(c.status)}</span>${time ? `<span class="sep">·</span>${time}` : ""}</span>`;
+  const label = short ? shortStatus(c.status) : c.status;
+  const tip = short && label !== c.status ? ` data-tip="${esc(c.status)}"` : "";
+  return `<span class="pill"${tip}>${icon}<span>${esc(label)}</span>${time ? `<span class="sep">·</span>${time}` : ""}</span>`;
 }
 const CELL_LABEL: Record<CellKey, string> = { deep: "深度介入", down: "降级处理", light: "轻介入", none: "不介入" };
 /** 需求类型：按页面分流里最重的那一格 */
@@ -888,6 +1277,45 @@ function triageTag(c: Card, cls = "c-tri"): string {
   const k = triageKey(c.cells);
   if (!k) return `<span class="${cls} tri-none-yet" data-tip="还没有页面分流：技术方案型 PRD 要先补操作层说明，或者还没预审">待分流</span>`;
   return `<span class="${cls} tri-${k}" data-tip="${esc(`页面分流：${triageText(c.cells)}。需求按最重的那一格算`)}">${CELL_LABEL[k]}</span>`;
+}
+/** Meegle 节点名（英文）→ 中文，没收录的照原样 */
+const NODE_CN: Record<string, string> = {
+  "Design Sync": "设计同步", "UI/UX Design": "UI/UX 设计", "Design Acceptance": "设计验收",
+  "Technical Solution Confirmation": "技术方案确认", "PRD Delivery": "PRD 产出", "PRD Quality Review": "PRD 质量评审",
+  "Formal Requirements Review": "需求正式评审", "Server Development": "服务端开发", "Server Testing": "服务端测试",
+  "Server Release": "服务端发布", "Admin Frontend Schedule": "后台前端排期", "Admin Frontend Development": "后台前端开发",
+  "Web Schedule": "Web 排期", "FE Testing": "前端测试", "FE Release": "前端发布", "Client Testing": "客户端测试", "End": "结束",
+};
+const nodeCn = (n: string) => NODE_CN[n] ?? n;
+/** 设计相关的节点优先显示 */
+const DESIGN_NODES = ["UI/UX Design", "Design Sync", "Design Acceptance"];
+function nodeTag(c: Card): string {
+  if (!c.nodes?.length || c.lane === "parked") return "";
+  const sorted = [...c.nodes].sort((a, b) => Number(DESIGN_NODES.includes(b.name)) - Number(DESIGN_NODES.includes(a.name)));
+  const first = sorted[0];
+  const all = sorted.map((n) => `${nodeCn(n.name)}${n.since ? `（${md(n.since.slice(0, 10))} 起）` : ""}`).join("、");
+  const at = c.nodesAt ? ` · ${hm(new Date(c.nodesAt))} 更新` : "";
+  return `<span class="c-node${DESIGN_NODES.includes(first.name) ? " is-design" : ""}" data-tip="${esc(`Meegle 当前节点：${all}${at}`)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.2"/><circle cx="19" cy="12" r="2.2"/><path d="M7.2 12h9.6"/></svg>${esc(nodeCn(first.name))}${sorted.length > 1 ? `<em>+${sorted.length - 1}</em>` : ""}</span>`;
+}
+const SCHED_MEEGLE: Record<string, string> = { queued: "正在填进 Meegle", done: "已填进 Meegle", failed: "Meegle 没填上", local: "只记在看板上，没写 Meegle" };
+function mySchedTag(c: Card): string {
+  const m = c.mySched;
+  if (!m) return "";
+  const clash = conflictText(c);
+  return `<span class="c-sched m-${m.meegle}${clash ? " is-clash" : ""}" data-tip="${esc(`${clash ? `排期冲突：${clash}。` : ""}设计排期 ${m.start} ～ ${m.end}（${m.days} 个工作日）· ${SCHED_MEEGLE[m.meegle]}${m.meegle_error ? `：${m.meegle_error}` : ""}`)}">${m.meegle === "queued" ? '<i class="spin" aria-hidden="true"></i>' : ""}${clash ? '<i class="ico-late" aria-hidden="true">▲</i>' : ""}排期 ${esc(md(m.start))}～${esc(md(m.end))}</span>`;
+}
+/** 附件卡片：缩略图 + 「AI 设计稿」+ 页数、更新时间、在哪看；点开分享页，没有分享页就看截图 */
+function attachHtml(c: Card): string {
+  const a = c.attach;
+  if (!a) return "";
+  const thumb = a.shots && !MASK
+    ? `<img loading="lazy" src="/shot?j=${encodeURIComponent(a.job)}&i=0" alt="">`
+    : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9h17M8 13h5M8 16h8"/></svg>`;
+  const meta = [a.pages ? `${a.pages} 页` : "", a.at ? `${ago(a.at) === "刚刚" ? "刚刚" : `${ago(a.at)}前`}更新` : "", a.where].filter(Boolean).join(" · ");
+  const inner = `<span class="at-thumb">${thumb}</span><span class="at-main"><b>AI 设计稿</b><span>${esc(meta)}</span></span><span class="at-go" aria-hidden="true">${a.url ? "↗" : "⤢"}</span>`;
+  if (a.url) return `<a class="c-attach" href="${esc(a.url)}" target="_blank" rel="noreferrer" data-tip="打开${esc(a.where)}，可以直接转给产品、研发">${inner}</a>`;
+  if (a.shots) return `<button type="button" class="c-attach" data-shot="${esc(a.job)}" data-i="0" data-n="${a.shots}" data-tip="还没有分享页，先看截图（共 ${a.shots} 张）">${inner}</button>`;
+  return `<span class="c-attach is-static">${inner}</span>`;
 }
 function iterTag(c: Card): string {
   if (!c.sched || c.lane === "parked") return "";
@@ -937,20 +1365,25 @@ function cardHtml(c: Card): string {
   const sec = rest.slice(0, keep);
   const menuItems = [...rest.slice(keep), ...c.menu];
   const menu = menuItems.length
-    ? `<details class="more"><summary aria-label="更多操作" data-tip="更多操作">⋯</summary><div class="menu">${menuItems.map((b) => btnHtml(b, true)).join("")}</div></details>`
+    ? `<details class="more"><summary aria-label="更多操作" data-tip="更多操作">⋯</summary><div class="menu">${menuHtml(menuItems, true)}</div></details>`
     : "";
-  const previewLink = preview?.href
-    ? `<a class="c-link" href="${esc(preview.href)}" target="_blank" rel="noreferrer" data-tip="${esc(tipOf(preview))}">预览<span class="ext">↗</span></a>`
+  const previewLink = preview?.href && !c.attach
+    ? `<a class="c-link" href="${esc(preview.href)}" target="_blank" rel="noreferrer" data-tip="${esc(tipOf(preview))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12c1-2.5 5-7 10-7s9 4.5 10 7c-1 2.5-5 7-10 7S3 14.5 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>打开预览<span class="ext">↗</span></a>`
     : "";
   // 轮到你、等产品的卡：按钮一直露在外面；AI 出稿中、已完成的收在展开里
-  const mine = (c.lane === "me" || c.lane === "pm") && (c.acts.length > 0 || c.menu.length > 0);
+  const mine = (c.lane === "me" || c.lane === "pm" || (c.lane === "done" && c.status !== "已完成")) && (c.acts.length > 0 || c.menu.length > 0);
+  // 有按钮的卡不再显示状态标签：按钮已经说明了状态，全称在详情里
   const acts = `<div class="c-acts"><span class="c-sp"></span>${menu}${sec.map((b) => btnHtml(b)).join("")}${pri.map((b) => btnHtml(b)).join("")}</div>`;
   const extra = c.extra.map((x) => `<p class="extra">${esc(x)}</p>`).join("");
   const hint = c.hint && c.desc !== c.hint ? `<p class="c-hint">${esc(c.hint)}</p>` : "";
-  return `<article class="card t-${c.tone}${c.busy === "running" ? " is-running" : ""}" data-id="${esc(c.id)}" tabindex="0" aria-expanded="false" aria-label="${esc(c.name)}">
-  <div class="c-top">${laneIcon(c.lane, "c-ico")}<h3${c.name.length > 36 || c.one ? ` data-tip="${esc([c.name.length > 36 ? c.name : "", c.one ?? ""].filter(Boolean).join("　—　"))}"` : ""}>${esc(c.name)}</h3><span class="c-tags">${triageTag(c)}${iter}</span></div>
+  return `<article data-iter="${esc(c.sched?.iteration ?? "none")}" class="card t-${c.tone}${c.busy === "running" ? " is-running" : ""}" data-id="${esc(c.id)}" tabindex="0" aria-expanded="false" aria-label="${esc(c.name)}">
+  <div class="c-top">${laneIcon(c.lane, "c-ico")}<h3${c.name.length > 36 || c.one ? ` data-tip="${esc([c.name.length > 36 ? c.name : "", c.one ?? ""].filter(Boolean).join("　—　"))}"` : ""}>${esc(c.name)}</h3></div>
+  ${triageTag(c) || iter || nodeTag(c) ? `<div class="c-tags">${triageTag(c)}${iter}${nodeTag(c)}</div>` : ""}
   ${c.desc ? `<p class="c-desc">${esc(c.desc)}</p>` : ""}
-  <div class="c-foot">${pillHtml(c)}<span class="c-meta">${keyChip(c)}${previewLink}</span></div>
+  ${attachHtml(c)}
+  ${mine
+    ? keyChip(c) || previewLink || mySchedTag(c) ? `<div class="c-foot is-meta"><span class="c-meta">${keyChip(c)}${mySchedTag(c)}${previewLink}</span></div>` : ""
+    : `<div class="c-foot">${pillHtml(c, true)}<span class="c-meta">${keyChip(c)}${mySchedTag(c)}${previewLink}</span></div>`}
   <div class="c-more"><div class="c-more-in">
     ${shots}${extra}${p0}${log}${hint}<button type="button" class="c-detail" data-open-detail>查看全部详情 →</button>${mine ? "" : acts}
   </div></div>
@@ -976,7 +1409,7 @@ function triageDetail(c: Card): string {
 function detailHtml(c: Card): string {
   const sc = c.sched;
   const sec = (title: string, body: string) => (body ? `<section class="d-sec"><h4>${title}</h4>${body}</section>` : "");
-  const meta = [c.pm ? esc(c.pm.startsWith("产品") ? c.pm : `产品 ${c.pm}`) : "", c.prdType ? esc(c.prdType) : ""].filter(Boolean).join(" · ");
+  const meta = [c.pm ? esc(c.pm.startsWith("产品") ? c.pm : `产品 ${c.pm}`) : "", c.nodes?.length ? `Meegle：${esc(c.nodes.map((n) => nodeCn(n.name)).join("、"))}` : "", c.prdType ? esc(c.prdType) : ""].filter(Boolean).join(" · ");
   const steps = `<ol class="d-steps">${STEPS.map((label, i) => `<li class="${i + 1 < c.step ? "done" : i + 1 === c.step ? "now" : ""}">${label}</li>`).join("")}</ol>`;
   // 本机预览命令属于稿子，不放在「现在」里挤按钮
   const preview = c.hint?.startsWith("本机预览：") ? c.hint.slice(5) : "";
@@ -985,7 +1418,7 @@ function detailHtml(c: Card): string {
     hint ? `<p class="d-hint">${esc(hint)}</p>` : "",
     c.next ? `<p class="d-mono">${esc(c.next)}</p>` : "",
     c.acts.length ? `<div class="acts">${c.acts.map((b) => btnHtml(b)).join("")}</div>` : "",
-    c.menu.length ? `<div class="d-more">${c.menu.map((b) => btnHtml(b)).join("")}</div>` : "",
+    c.menu.length ? `<div class="d-more">${menuHtml(c.menu, false)}</div>` : "",
   ].join("");
   const draft = [
     c.summary ? `<p>${esc(c.summary)}</p>` : "",
@@ -1028,6 +1461,50 @@ function detailHtml(c: Card): string {
 </div>`;
 }
 
+// ---- 排期冲突：只看你定下的排期（卡片上设的、填进 Meegle 的、往后排的预估），不拦，只标出来 ----
+type Win = { id: string; name: string; start: string; end: string };
+function windowsOf(cards: Card[]): Win[] {
+  const out: Win[] = [];
+  for (const c of cards) {
+    if (c.mySched && ["me", "pm", "ai"].includes(c.lane)) out.push({ id: c.id, name: c.name, start: c.mySched.start, end: c.mySched.end });
+    else if (c.lane === "later" && c.postpone) out.push({ id: c.id, name: c.name, start: c.postpone.start, end: c.postpone.end });
+  }
+  return out;
+}
+/** 每天排了哪些需求（只算工作日，请假日照算，好看出冲突） */
+let LOAD = new Map<string, Win[]>();
+function computeConflicts(cards: Card[]) {
+  const wins = windowsOf(cards);
+  LOAD = new Map();
+  for (const w of wins) for (let d = w.start; d <= w.end; d = shiftDay(d, 1)) if (!isWeekend(d)) (LOAD.get(d) ?? LOAD.set(d, []).get(d)!).push(w);
+  for (const c of cards) {
+    const w = wins.find((x) => x.id === c.id);
+    if (!w) continue;
+    const others = new Map<string, string[]>();
+    let leave = 0;
+    for (let d = w.start; d <= w.end; d = shiftDay(d, 1)) {
+      if (isWeekend(d)) continue;
+      if (LEAVE.has(d)) leave++;
+      for (const o of LOAD.get(d) ?? []) if (o.id !== c.id) (others.get(o.name) ?? others.set(o.name, []).get(o.name)!).push(d);
+    }
+    const marks = c.sched && c.lane !== "later" ? keyMarks(c.sched) : [];
+    const last = [...marks].sort((a, b) => a.date.localeCompare(b.date)).pop();
+    const late = last && w.end > last.date ? Math.round((Date.parse(w.end) - Date.parse(last.date)) / 86_400_000) : 0;
+    if (others.size || leave || late)
+      c.conflict = { overlaps: [...others.entries()].map(([name, days]) => ({ name, days })), leave, late, deadlineLabel: last?.label };
+  }
+}
+const rangeText = (days: string[]) => (days.length === 1 ? md(days[0]) : `${md(days[0])}～${md(days[days.length - 1])}`);
+function conflictText(c: Card): string {
+  const k = c.conflict;
+  if (!k) return "";
+  return [
+    ...k.overlaps.map((o) => `和「${o.name}」重叠 ${rangeText(o.days)}（${o.days.length} 天）`),
+    k.leave ? `中间有 ${k.leave} 天请假` : "",
+    k.late ? `比${k.deadlineLabel ?? "截止"}晚 ${k.late} 天` : "",
+  ].filter(Boolean).join("；");
+}
+
 function summary(cards: Card[]): string {
   const n = (l: Lane) => cards.filter((c) => c.lane === l).length;
   const pm = cards.filter((c) => c.lane === "pm");
@@ -1042,12 +1519,30 @@ function summary(cards: Card[]): string {
     longest && days(longest.since) >= 2
       ? `<p class="chase">最该催：${esc(longest.name)}（${esc(longest.pm ?? "产品")}，已等 ${esc(ago(longest.since))}）<button type="button" class="link" data-dialog="nudge" data-arg="${esc(longest.id)}" data-tip="${esc(TIPS.nudge)}">催一下</button></p>`
       : "";
-  return `<p class="sum">${parts.join('<span class="dot">·</span>')}</p>${chase}`;
+  const t = todayYmd();
+  const soon = (loadState().leaves ?? []).filter((l) => l.end >= t && l.start <= shiftDay(t, 14));
+  const leave = soon.length
+    ? `<span class="sum-leave" data-tip="排期会跳过请假的日子">${soon.map((l) => `${md(l.start)}${l.end !== l.start ? `～${md(l.end)}` : ""} ${l.start <= t ? "请假中" : "请假"}`).join("、")}</span>`
+    : "";
+  let nudge = "";
+  try {
+    const rv = reviewNudge();
+    if (rv?.reasons.length) {
+      const tip = rv.reasons.map((r) => `${r.text}${r.names.length && !MASK ? `：${r.names.join("、")}` : ""}`).join("\n");
+      nudge = `<div class="rv-nudge"><span class="rv-t">▲ ${md(rv.iteration)} 迭代该看排期了</span><span class="rv-r" data-tip="${esc(`${tip}\n建议在开工前 ${REVIEW_AHEAD} 个工作日（${md(rv.reviewBy)}）之前排好`)}">${esc(rv.reasons.map((r) => r.text).join(" · "))}</span><a class="btn" href="#schedule">去排期</a><button type="button" class="btn" data-act="sched_review_ack" data-arg="${rv.iteration}" data-tip="记下这次看过了；之后有新情况再提醒">看过了</button></div>`;
+    }
+  } catch (err) {
+    console.error("[review-nudge]", err);
+  }
+  const clashN = cards.filter((c) => c.conflict).length;
+  const clash = clashN ? `<a class="sum-clash" href="#schedule" data-tip="${esc(cards.filter((c) => c.conflict).map((c) => `${c.name}：${conflictText(c)}`).join("\n"))}">▲ 排期冲突 ${clashN} 处</a>` : "";
+  return `<p class="sum">${parts.join('<span class="dot">·</span>')}${leave}${clash}</p>${chase}${nudge}`;
 }
 
 // ---- 甘特图：按迭代分组，左边需求名固定，右边时间轴横向滚动 ----
 const GT_W = 24; // 每天的宽度（px）
-function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>): string {
+function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>, plan?: SuggestPlan): string {
+  const sug = new Map((plan?.items ?? []).map((x) => [x.id, x]));
   const today = todayYmd();
   type Bar = { c: Card; start: string; end: string; kind: "plan" | "later" | "done" | "my"; marks: { label: string; date: string }[]; s?: string };
   const bars = new Map<string, Bar>();
@@ -1072,7 +1567,7 @@ function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>):
     }
   const all = [...bars.values()];
   if (!all.length) return '<div class="gt-empty sv-empty">暂无需求</div>';
-  const dates = all.flatMap((b) => [b.start, b.end, ...(b.s ? [b.s] : [])]);
+  const dates = [...all.flatMap((b) => [b.start, b.end, ...(b.s ? [b.s] : [])]), ...(plan?.items ?? []).map((x) => x.end)];
   const iterDates = groups.map(([k]) => k).filter((k) => k !== "9999");
   let from = [shiftDay(today, -7), ...dates].sort()[0];
   let to = [shiftDay(today, 14), ...dates, ...iterDates].sort().pop()!;
@@ -1087,7 +1582,11 @@ function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>):
   const iters: string[] = [];
   for (let k = -6; k < 40; k++) { const d = iterAt(k); if (d >= from && d <= to) iters.push(d); }
   const overlay = [
-    ...dayList.map((d, i) => (!isWorkday(d) ? `<i class="gt-wk" style="left:${i * GT_W}px"></i>` : "")),
+    ...dayList.map((d, i) =>
+      LEAVE.has(d) && !isWeekend(d)
+        ? `<i class="gt-leave" style="left:${i * GT_W}px" data-tip="${esc(`${md(d)} 请假${LEAVE.get(d) ? `：${LEAVE.get(d)}` : ""}`)}"></i>`
+        : isWeekend(d) ? `<i class="gt-wk" style="left:${i * GT_W}px"></i>` : "",
+    ),
     ...iters.map((d) => `<i class="gt-iter" style="left:${x(d) + GT_W / 2}px" data-tip="${esc(`${md(d)} 迭代发版`)}"><b>${esc(md(d))}</b></i>`),
     today >= from && today <= to ? `<i class="gt-today" style="left:${x(today) + GT_W / 2}px"><b>今天</b></i>` : "",
   ].join("");
@@ -1095,10 +1594,23 @@ function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>):
     .map((d, i) => {
       const dd = Number(d.slice(8, 10));
       const month = i === 0 || dd === 1 ? `<em>${Number(d.slice(5, 7))} 月</em>` : "";
-      return `<span class="gt-day${!isWorkday(d) ? " wk" : ""}${d === today ? " now" : ""}">${month}${dd}</span>`;
+      return `<span class="gt-day${isWeekend(d) ? " wk" : ""}${LEAVE.has(d) && !isWeekend(d) ? " lv" : ""}${d === today ? " now" : ""}">${month}${dd}</span>`;
     })
     .join("");
   const rel = (d: number) => (d < 0 ? `已过 ${-d} 天` : d === 0 ? "今天" : `剩 ${d} 天`);
+  // 这一行排期里和别的排期重叠的日子：红色斜纹
+  const clashMarks = (c: Card) =>
+    (c.conflict?.overlaps ?? [])
+      .flatMap((o) => o.days.map((d) => ({ d, name: o.name })))
+      .filter((m, i, arr) => arr.findIndex((y) => y.d === m.d) === i)
+      .map((m) => `<i class="gt-clash" style="left:${x(m.d)}px" data-tip="${esc(`${md(m.d)} 和「${m.name}」重叠`)}"></i>`)
+      .join("");
+  const ghost = (id: string) => {
+    const g = sug.get(id);
+    if (!g) return "";
+    const gl = x(g.start);
+    return `<span class="gt-ghost f-${g.fit}${g.manual ? " is-set" : ""}" style="left:${gl}px;width:${Math.max(GT_W, x(g.end) - gl + GT_W)}px" data-tip="${esc(g.manual ? `${g.plannedFrom === "meegle" ? "Meegle 已排的设计期" : "你定的设计排期"}：${md(g.start)} ～ ${md(g.end)} · ${g.advice}` : `建议设计期 第 ${g.order} 个：${md(g.start)} ～ ${md(g.end)}（约 ${g.days} 天）· ${g.advice}`)}"></span>`;
+  };
   const rows = groups
     .map(([k, list]) => {
       const title = k === "9999" ? "未定迭代" : `${md(k)} 迭代`;
@@ -1122,9 +1634,9 @@ function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>):
             .join("");
           const sTick = b.s && b.s >= from && b.s <= to ? `<i class="gt-s" style="left:${x(b.s) + GT_W / 2}px" data-tip="${esc(`研发开工 ${md(b.s)}`)}"></i>` : "";
           const status = c.lane === "later" ? `<span class="gt-st">往后排</span>` : `<span class="gt-st t-${c.tone}">${esc(c.status)}</span>`;
-          return `<div class="gt-row t-${late ? "danger" : c.tone}"${c.lane !== "later" ? ` data-detail="${esc(c.id)}" tabindex="0"` : ""}>
+          return `<div class="gt-row t-${late ? "danger" : c.tone}"${` data-detail="${esc(c.id)}" tabindex="0"`}>
   <div class="gt-lab">${laneIcon(c.lane === "later" ? "parked" : c.lane, "c-ico")}<span class="gt-name" data-tip="${esc(c.name)}">${esc(c.name)}</span>${status}</div>
-  <div class="gt-track"><span class="gt-bar k-${b.kind}${late ? " late" : ""}" style="left:${left}px;width:${width}px" data-tip="${esc(tip)}"></span>${over}${sTick}${marks}</div>
+  <div class="gt-track"><span class="gt-bar k-${b.kind}${late ? " late" : ""}" style="left:${left}px;width:${width}px" data-tip="${esc(tip)}"></span>${over}${ghost(c.id)}${clashMarks(c)}${sTick}${marks}</div>
 </div>`;
         })
         .join("");
@@ -1133,6 +1645,13 @@ function ganttOf(groups: [string, Card[]][], laneOrder: Record<string, number>):
     .join("");
   return `<div class="gt" data-today="${x(today)}"><div class="gt-scroll"><div class="gt-grid" style="--n:${n};--w:${GT_W}px">
   <div class="gt-headrow"><div class="gt-lab gt-corner">需求</div><div class="gt-track gt-days">${head}</div></div>
+  <div class="gt-loadrow"><div class="gt-lab"><span>每日负载</span><em data-tip="每天排了几件事：只算你定下的排期（卡片上设的、填进 Meegle 的、往后排的预估）；2 件以上标红">?</em></div><div class="gt-track gt-load">${dayList
+    .map((d) => {
+      const l = isWeekend(d) ? [] : LOAD.get(d) ?? [];
+      const cls = !l.length ? "" : l.length > 1 || LEAVE.has(d) ? " hot" : " one";
+      return `<span class="ld${cls}"${l.length ? ` data-tip="${esc(`${md(d)}${LEAVE.has(d) ? "（请假）" : ""}：${l.map((w) => w.name).join("、")}`)}"` : ""}>${l.length || ""}</span>`;
+    })
+    .join("")}</div></div>
   <div class="gt-body"><div class="gt-overlay">${overlay}</div>${rows}</div>
 </div></div></div>`;
 }
@@ -1181,8 +1700,78 @@ function maskCards(cards: Card[]) {
       if (b.href) b.href = "#";
     }
     if (c.shots) c.shots = { job: demoId, n: c.shots.n };
+    if (c.attach) c.attach = { ...c.attach, url: undefined, job: demoId };
+    if (c.lane === "handed") { c.status = "已转给其他设计师"; c.hint = "已转给其他设计师（脱敏）"; }
     c.id = demoId;
   });
+}
+
+const tileHtml = (t: Tile) =>
+  `<div class="st-tile${t.warn ? " st-warn" : ""}" data-tip="${esc(t.tip)}"><span class="st-label">${esc(t.label)}</span><b class="st-value">${esc(t.value)}</b><span class="st-sub">${esc(t.sub)}</span></div>`;
+
+/** 指标页：交权进度。每类要你拍板的决定，agent 的建议和你的选择一致了多少次 */
+function delegationHtml(showTest: boolean, mask: boolean): string {
+  const s = loadState();
+  const rows = computeDelegation(showTest, s);
+  const stTxt = { ready: "可以交给 agent", watch: "继续观察", far: "差得远" };
+  const list = rows
+    .map((r) => {
+      const rate = r.n ? Math.round((r.agree / r.n) * 100) : 0;
+      const fill = Math.min(100, Math.round((r.n / READY_N) * 100));
+      return `<li class="dg-row dg-${r.status}" data-tip="${esc(r.tip)}"><div class="dg-main"><span class="dg-label">${esc(r.label)}</span><span class="dg-hint">${esc(r.hint)}</span></div>
+<div class="dg-bar" aria-hidden="true"><i style="width:${fill}%"></i></div>
+<span class="dg-num">${r.n ? `${rate}%` : "—"}<small>${r.agree}/${r.n} 次一致</small></span><span class="dg-st">${r.status === "ready" && r.kind === "send_pm" ? "P0 写得够好" : stTxt[r.status]}</span></li>`;
+    })
+    .join("");
+  const off = (s.decisions ?? []).filter((d) => !d.agree && (showTest || !isTest(d.work_item_id))).slice(-6).reverse();
+  const offHtml = mask
+    ? ""
+    : off.length
+      ? `<h3 class="st-h">最近不一致的</h3><ul class="cr-list">${off
+          .map(
+            (d) =>
+              `<li><div class="cr-main"><span class="cr-kind">${esc(DECISION_LABEL[d.kind])}</span><span class="cr-name">${esc(d.req_name)}</span><span class="cr-when">${esc(d.at.slice(5, 10))}</span><p class="cr-detail">agent：${esc(d.agent)} → 你：${esc(d.human)}${d.reason ? ` · agent 的理由：${esc(d.reason.slice(0, 200))}` : ""}</p></div></li>`,
+          )
+          .join("")}</ul>`
+      : "";
+  return `<h3 class="st-h st-h-big">交权进度</h3>
+<p class="st-scope">要你拍板的地方，agent 先给一个建议（快审的自评在你点完之后才显示），你照常决定。某类决定满 ${READY_N} 次、一致率到 ${Math.round(READY_RATE * 100)}%，就可以考虑交给 agent 自己定、事后汇报。「发给产品」那一行只看预审写的 P0 能不能原样发出；就算一致率很高，发不发也永远由你确认。</p>
+<ul class="dg-list">${list}</ul>
+${offHtml}`;
+}
+
+/** 指标页下半部分：预审准确度 + 每周复盘清单（每条纠正可以选进考题或忽略） */
+function accuracyHtml(showTest: boolean, mask: boolean): string {
+  const a = computeAccuracy(showTest);
+  const tiles = a.tiles
+    .map((t) => `<div class="st-tile${t.warn ? " st-warn" : ""}" data-tip="${esc(t.tip)}"><span class="st-label">${esc(t.label)}</span><b class="st-value">${esc(t.value)}</b><span class="st-sub">${esc(t.sub)}</span></div>`)
+    .join("");
+  const weekRows = a.weeks
+    .map((w) => `<tr><td>${esc(w.week)} 那周</td><td class="r-num">${w.reviews}</td><td class="r-num">${w.proposed}</td><td class="r-num">${w.fp}</td><td class="r-num">${w.rewritten}</td><td class="r-num">${w.pages}</td><td class="r-num">${w.missed}</td></tr>`)
+    .join("");
+  const stTxt: Record<string, string> = { new: "待复盘", exam: "已选进考题", dismissed: "不算错" };
+  const list = mask
+    ? `<p class="sv-empty">脱敏中，不显示纠正明细。</p>`
+    : a.items.length
+      ? `<ul class="cr-list">${a.items
+          .map((c) => {
+            const acts =
+              c.status === "new"
+                ? btnHtml({ label: "选进考题", act: "correction_exam", arg: c.id, tip: "这道 PRD 会做成固定考题，标准答案按你纠正后的结论；复盘时在 Claude 里说「把选中的错题做成考题」" }) +
+                  btnHtml({ label: "不算错", act: "correction_dismiss", arg: c.id, tip: "看过了，这次不算预审判错（例如只是你这次先不出这页），不计入准确度" })
+                : btnHtml({ label: "撤回", act: "correction_reopen", arg: c.id, tip: "放回待复盘" });
+            const detail = [c.short ? `「${c.short}」` : "", c.before ? `预审：${c.before}` : "", c.after ? `→ ${c.after}` : ""].filter(Boolean).join(" ");
+            return `<li class="cr-${c.status}"><div class="cr-main"><span class="cr-kind">${esc(KIND_LABEL[c.kind])}</span><span class="cr-name">${esc(c.req_name)}</span><span class="cr-when">${esc(c.at.slice(5, 10))}</span>${detail ? `<p class="cr-detail">${esc(detail.slice(0, 300))}</p>` : ""}</div><span class="cr-st">${stTxt[c.status]}</span><span class="cr-acts">${acts}</span></li>`;
+          })
+          .join("")}</ul>`
+      : `<p class="sv-empty">近 30 天没有纠正记录。你在发给产品前删改 P0、产品勾「PRD 里已经写了」、出稿时勾了「不介入」页、标记不需要设计、重出时勾「预审没问出来」，都会记在这里。</p>`;
+  return `<h3 class="st-h st-h-big">预审准确度</h3>
+<p class="st-scope">从你和产品对预审的纠正里算，近 30 天。点「不算错」的不计入。</p>
+<div class="st-grid">${tiles}</div>
+<div class="tbl-wrap cr-weeks"><table class="tbl"><thead><tr><th>周</th><th class="r-num">预审</th><th class="r-num">提的 P0</th><th class="r-num">误报</th><th class="r-num">改写</th><th class="r-num">分流判错</th><th class="r-num">漏判</th></tr></thead><tbody>${weekRows}</tbody></table></div>
+<h3 class="st-h">复盘清单</h3>
+<p class="st-scope">每周看一遍：真是预审判错的「选进考题」，下次在 Claude 里做成考题、改预审规则、跑考题验证；不是预审的问题点「不算错」。</p>
+${list}`;
 }
 
 /** 页面文案里写的是「Slack」，按实际用的聊天平台换掉 */
@@ -1196,6 +1785,7 @@ function renderBoard(showTest: boolean, mask = false): string {
   const weekly = mask ? undefined : weekly0;
   const ledger = mask ? undefined : ledger0;
   const cards = all.filter((c) => showTest || !c.test);
+  computeConflicts(cards);
   const testCount = all.filter((c) => c.test).length;
   const widths: string[] = [];
   const lanesHtml = LANES.map((l) => {
@@ -1209,9 +1799,26 @@ function renderBoard(showTest: boolean, mask = false): string {
 </section>`;
   }).join("");
   const total = cards.filter((c) => c.lane !== "parked").length;
-  const lanes = `<div class="shell">
-  <div class="shell-head"><p class="crumb">需求<span>/</span><b>全部 ${total}</b></p>
-    <div class="seg" role="group" aria-label="视图"><button type="button" data-view="board" data-tip="按状态分列">看板</button><button type="button" data-view="list" data-tip="一列往下排，适合窄屏">列表</button></div></div>
+  const live = cards.filter((c) => ["me", "pm", "ai", "done"].includes(c.lane));
+  const iterCount = new Map<string, number>();
+  for (const c of live) { const k = c.sched?.iteration ?? "none"; iterCount.set(k, (iterCount.get(k) ?? 0) + 1); }
+  const iterTabs = [...iterCount.entries()]
+    .sort(([a], [b]) => (a === "none" ? "9999" : a).localeCompare(b === "none" ? "9999" : b))
+    .map(([k, v]) => `<button type="button" role="tab" data-iter-f="${k}"><span>${k === "none" ? "未定迭代" : `${md(k)} 迭代`}</span><b>${v}</b></button>`)
+    .join("");
+  const extraTpl = cards
+    .filter((c) => c.lane === "later" || c.lane === "parked" || c.lane === "handed")
+    .map((c) => `<div class="tpl-holder" data-id="${esc(c.id)}" hidden><template class="detail">${detailHtml(c)}</template></div>`)
+    .join("");
+  const lanes = `${extraTpl}<div class="shell">
+  <div class="shell-head">
+    <div class="flt" role="tablist" aria-label="按迭代筛选">
+      <button type="button" role="tab" data-iter-f=""><span>全部</span><b>${live.length}</b></button>${iterTabs}
+    </div>
+    <div class="flt-r">
+      <div class="seg" role="group" aria-label="视图"><button type="button" data-view="board" data-tip="按状态分列">看板</button><button type="button" data-view="list" data-tip="一列往下排，适合窄屏">列表</button></div>
+    </div>
+  </div>
   <div class="lanes" style="--cols:${widths.join(" ")}">${lanesHtml}</div>
 </div>`;
   const later = cards.filter((c) => c.lane === "later");
@@ -1221,14 +1828,38 @@ function renderBoard(showTest: boolean, mask = false): string {
         .map((c) => {
           const p = c.postpone!;
           const st = `<span class="lt-m lt-${p.meegle}"${p.meegle_error ? ` data-tip="${esc(p.meegle_error)}"` : ""}>${p.meegle === "queued" ? '<i class="spin" aria-hidden="true"></i>' : ""}${meegleState[p.meegle]}</span>`;
-          return `<li><span class="lt-name">${esc(c.name)}</span><span class="lt-info">排到 ${esc(p.to_iteration ? md(p.to_iteration) : "下个")} 迭代 · 设计 ${esc(md(p.start))}～${esc(md(p.end))}</span>${st}<span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`;
+          return `<li data-detail="${esc(c.id)}"><span class="lt-name">${esc(c.name)}</span><span class="lt-info">排到 ${esc(p.to_iteration ? md(p.to_iteration) : "下个")} 迭代 · 设计 ${esc(md(p.start))}～${esc(md(p.end))}</span>${st}<span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`;
         })
         .join("")}</ul>`
     : `<p class="sv-empty">没有往后排的需求。这个迭代排不下时，在卡片「⋯」里点「往后排」。</p>`}</section>`;
+  const handed = cards.filter((c) => c.lane === "handed");
+  const handedHtml = `<section class="side-view handed-view"><h2 class="sv-h">已转出<span>${handed.length}</span></h2>${handed.length
+    ? `<ul class="sv-list">${handed.map((c) => `<li data-detail="${esc(c.id)}"><span class="lt-name">${esc(c.name)}</span><span class="lt-info">${esc(c.status)}</span><span class="lt-m">${esc((c.hint ?? "").split(" · ").slice(1).join(" · "))}</span><span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`).join("")}</ul>`
+    : `<p class="sv-empty">没有转出去的需求。需要别人接手时，在卡片「⋯」里点「转给其他设计师」。</p>`}</section>`;
   const parked = cards.filter((c) => c.lane === "parked");
   const parkedHtml = `<section class="side-view parked-view"><h2 class="sv-h">不需要设计<span>${parked.length}</span></h2>${parked.length
-    ? `<ul class="sv-list">${parked.map((c) => `<li><span class="lt-name">${esc(c.name)}</span><span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`).join("")}</ul>`
+    ? `<ul class="sv-list">${parked.map((c) => `<li data-detail="${esc(c.id)}"><span class="lt-name">${esc(c.name)}</span><span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`).join("")}</ul>`
     : `<p class="sv-empty">没有标记为不需要设计的需求。</p>`}</section>`;
+
+  // 流水线指标：都是汇总数字，不带需求名，脱敏时照常显示
+  const mt = computeMetrics(showTest);
+  const goals = computeTargets(showTest);
+  const statsHtml = `<section class="side-view stats-view"><h2 class="sv-h">流水线指标</h2>
+<h3 class="st-h st-h-top">设计目标</h3>
+<p class="st-scope">设计介入得够不够早、问题有没有赶在研发开工前定下来、多久能过稿。开工日期取 Meegle 排期。</p>
+<div class="st-grid">${goals.map(tileHtml).join("")}</div>
+<h3 class="st-h st-h-big">流水线指标</h3>
+<p class="st-scope">近 30 天${mt.since ? `（数据从 ${esc(mt.since)} 开始）` : ""}${mt.note ? ` · ${esc(mt.note)}` : ""}</p>
+<div class="st-grid">${mt.tiles
+    .map(
+      (t) => `<div class="st-tile${t.warn ? " st-warn" : ""}" data-tip="${esc(t.tip)}"><span class="st-label">${esc(t.label)}</span><b class="st-value">${esc(t.value)}</b><span class="st-sub">${t.warn ? '<span class="st-flag">需要催</span>' : ""}${esc(t.sub)}</span></div>`,
+    )
+    .join("")}</div>
+<h3 class="st-h">本周</h3>
+<ul class="st-week">${mt.week.map((w) => `<li><b>${w.n}</b><span>${esc(w.label)}</span></li>`).join("")}</ul>
+<p class="st-how">鼠标停在每个数字上看口径。一次通过率看 AI 出稿的命中率；质检拦下的次数持续偏高，说明预审规则或出稿助手哪里该改。</p>
+${delegationHtml(showTest, mask)}
+${accuracyHtml(showTest, mask)}</section>`;
 
   // 2) 迭代排期：按迭代分组的表格
   const rows = cards.filter((c) => c.lane !== "parked");
@@ -1248,7 +1879,7 @@ function renderBoard(showTest: boolean, mask = false): string {
         .sort((a, b) => laneOrder[a.lane] - laneOrder[b.lane] || days(b.since) - days(a.since))
         .map((c) => {
           const status = c.lane === "later" && c.postpone ? `<span class="pill t-mute"><span>已往后排 → ${esc(c.postpone.to_iteration ? md(c.postpone.to_iteration) : "下个")}</span></span>` : pillHtml(c);
-          return `<tr class="row t-${c.tone}"${c.lane !== "later" ? ` data-detail="${esc(c.id)}" tabindex="0"` : ""}>
+          return `<tr class="row t-${c.tone}"${` data-detail="${esc(c.id)}" tabindex="0"`}>
   <td class="r-name"><div>${laneIcon(c.lane === "later" ? "parked" : c.lane, "c-ico")}<span>${esc(c.name)}</span></div></td>
   <td>${status}</td><td>${triageTag(c, "c-tri") || '<span class="r-dim">—</span>'}</td><td class="r-dim">${esc(c.pm ?? "—")}</td><td class="r-mk">${keyChip(c) || '<span class="r-dim">—</span>'}</td>
   <td class="r-num">${c.remaining ? `${c.remaining} 天` : "—"}</td></tr>`;
@@ -1257,10 +1888,41 @@ function renderBoard(showTest: boolean, mask = false): string {
       return `<tr class="grp"><td colspan="6"><b>${head}</b><span>${sub}</span></td></tr>${trs}`;
     })
     .join("");
-  const ganttHtml = ganttOf([...groups.entries()].sort(([a], [b]) => a.localeCompare(b)), laneOrder);
+  const plan = suggestPlan(cards.filter((c) => showTest || !c.test), MASK ? {} : loadState().sched_writes);
+  const ganttHtml = ganttOf([...groups.entries()].sort(([a], [b]) => a.localeCompare(b)), laneOrder, plan);
+  const fitText: Record<SuggestItem["fit"], string> = { ok: "按时", tight: "偏紧", late: "赶不上", overdue: "已过截止", free: "无截止" };
+  const meegleTxt: Record<string, string> = { queued: "Meegle 写入中…", done: "已填进 Meegle", failed: "Meegle 没写上", local: "只记在看板上" };
+  const fillable = plan.items.filter((x) => x.action === "meegle" && !(x.meegle && x.meegle.status !== "failed" && x.meegle.start === x.start && x.meegle.end === x.end));
+  const sugRows = plan.items
+    .map((x) => {
+      const act =
+        x.action === "postpone"
+          ? btnHtml({ label: "往后排", dialog: "postpone", arg: x.id, tip: `打开往后排弹框，日期按建议填好：${md(x.start)} ～ ${md(x.end)}` }).replace("data-dialog", `data-start="${x.start}" data-end="${x.end}" data-dialog`)
+          : x.action === "meegle"
+            ? x.meegle && x.meegle.start === x.start && x.meegle.end === x.end && x.meegle.status !== "failed"
+              ? `<span class="lt-m lt-${x.meegle.status}">${x.meegle.status === "queued" ? '<i class="spin" aria-hidden="true"></i>' : ""}${meegleTxt[x.meegle.status]}</span>`
+              : btnHtml({ label: "填进 Meegle", act: "meegle_schedule", arg: x.id, confirm: `把「${x.name}」的设计期 ${md(x.start)} ～ ${md(x.end)}（约 ${x.days} 天）填进 Meegle「UI/UX 设计」排期？`, tip: "只填 Meegle「UI/UX 设计」节点的计划排期，不发评论" })
+            : "";
+      return `<li class="sg f-${x.fit}" data-detail="${esc(x.id)}">
+  <span class="sg-n">${x.order}</span>
+  <span class="sg-name">${laneIcon(x.lane, "c-ico")}<span>${esc(x.name)}</span></span>
+  <span class="sg-when">${esc(md(x.start))}～${esc(md(x.end))}<em>${x.days} 天</em></span>
+  <span class="sg-dl">${x.deadline ? `${esc(x.deadlineLabel ?? "截止")} ${esc(md(x.deadline))}` : "—"}</span>
+  <span class="sg-fit">${fitText[x.fit]}${x.lateDays > 0 && (x.fit === "late" || x.fit === "overdue") ? ` ${x.lateDays} 天` : ""}</span>
+  <span class="sg-adv">${esc(x.advice)}</span>
+  <span class="sg-act">${act}</span>
+</li>`;
+    })
+    .join("");
+  const sugHtml = plan.items.length
+    ? `<details class="sug" open><summary><span class="sug-t">建议排期</span><span class="sug-sum">手上 ${plan.items.length} 条，约 ${plan.totalDays} 个工作日，排到 <b>${plan.finish ? esc(md(plan.finish)) : "—"}</b>${plan.lateCount ? `；<b class="sug-bad">${plan.lateCount} 条赶不上截止</b>` : "，都赶得上"}</span>
+  ${fillable.length ? btnHtml({ label: `赶得上的 ${fillable.length} 条填进 Meegle`, act: "meegle_schedule_all", arg: "all", confirm: `把 ${fillable.length} 条赶得上的需求的建议设计期填进 Meegle「UI/UX 设计」排期？只填排期，不发评论。`, tip: "只填赶得上截止的；赶不上的先决定往后排还是降级" }) : ""}</summary>
+  <p class="sug-how">一个设计、按工作日排：截止早的先做，同一天截止的 AI 已出稿、研发已开工的在前；工作量按页面分流估（深度介入 2 天/页，降级、轻介入 0.5 天/页，AI 已出稿减半）；卡在 P0 上的按产品 ${ANSWER_DAYS} 个工作日内答复估。甘特图上的虚线框就是建议的设计期。</p>
+  <ul class="sg-list">${sugRows}</ul></details>`
+    : "";
   const tableHtml = `<section class="sched-view">
 <div class="sv-bar"><div class="seg" role="group" aria-label="排期视图"><button type="button" data-sv="gantt">甘特图</button><button type="button" data-sv="table">表格</button></div>
-<p class="gt-legend"><span><i class="lg-bar"></i>设计期</span><span><i class="lg-bar lg-later"></i>往后排（预估）</span><span><i class="lg-mk"></i>P0 清零 / 出稿 / 过稿</span><span><i class="lg-s"></i>研发开工</span><span><i class="lg-today"></i>今天</span><span><i class="lg-iter"></i>迭代发版</span></p></div>
+<p class="gt-legend"><span><i class="lg-bar"></i>设计期</span><span><i class="lg-bar lg-later"></i>往后排（预估）</span><span><i class="lg-mk"></i>P0 清零 / 出稿 / 过稿</span><span><i class="lg-s"></i>研发开工</span><span><i class="lg-today"></i>今天</span><span><i class="lg-ghost"></i>建议设计期</span><span><i class="lg-iter"></i>迭代发版</span></p></div>
 ${ganttHtml}
 <div class="tbl-wrap"><table class="tbl">
 <thead><tr><th>需求</th><th>状态</th><th>分流</th><th>产品</th><th>关键截止</th><th class="r-num" data-tip="按页面分流估的还要投入的设计工作日">设计投入</th></tr></thead>
@@ -1272,16 +1934,15 @@ ${ganttHtml}
   const navItem = (route: string, icon: string, label: string, count?: number, hot = false) =>
     `<a href="#${route}" data-route="${route}">${icon}<span class="n-label">${label}</span>${count !== undefined ? `<span class="n-count${hot && count ? " hot" : ""}">${count}</span>` : ""}</a>`;
   const navHtml = `<p class="nav-h">工作台</p>
-${navItem("all", ICO('<rect x="3.5" y="4" width="5" height="16" rx="1.5"/><rect x="10.5" y="4" width="5" height="11" rx="1.5"/><rect x="17.5" y="4" width="3" height="7" rx="1.2"/>'), "全部需求", total)}
-${navItem("me", laneIcon("me", "n-ico"), "轮到你", n("me"), true)}
-${navItem("pm", laneIcon("pm", "n-ico"), "等产品回复", n("pm"))}
-${navItem("ai", laneIcon("ai", "n-ico"), "AI 出稿中", n("ai"))}
-${navItem("done", laneIcon("done", "n-ico"), "待过稿 · 已完成", n("done"))}
+<a href="#all" data-route="all">${ICO('<rect x="3.5" y="4" width="5" height="16" rx="1.5"/><rect x="10.5" y="4" width="5" height="11" rx="1.5"/><rect x="17.5" y="4" width="3" height="7" rx="1.2"/>')}<span class="n-label">需求工作台</span>${n("me") ? `<span class="n-count hot" data-tip="轮到你 ${n("me")} 条">${n("me")}</span>` : ""}<span class="n-count">${total}</span></a>
 <p class="nav-h">规划</p>
 ${navItem("schedule", ICO('<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>'), "迭代排期", rows.length)}
 ${navItem("later", ICO('<path d="M4 12a8 8 0 1 0 2.3-5.6"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/>'), "已往后排", later.length)}
 ${navItem("parked", laneIcon("parked", "n-ico"), "不需要设计", parked.length)}
+${navItem("handed", ICO('<circle cx="9" cy="8" r="3.5"/><path d="M3 20c.5-3.4 3-5.3 6-5.3"/><path d="M14 15h7M18 12l3 3-3 3"/>'), "已转出", handed.length)}
+<button type="button" id="open-leave" data-tip="登记请假或公司放假，排期会跳过这些日子">${ICO('<path d="M12 3.5a8.5 8.5 0 1 0 8.5 8.5"/><path d="M12 7v5l3 2"/><path d="M17 3.5l4 4M21 3.5l-4 4"/>')}<span class="n-label">我的请假</span>${(() => { const t = todayYmd(); const n0 = (loadState().leaves ?? []).filter((l) => l.end >= t).length; return n0 ? `<span class="n-count">${n0}</span>` : ""; })()}</button>
 <p class="nav-h">参考</p>
+${navItem("stats", ICO('<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>'), "流水线指标")}
 <button type="button" id="open-flow" data-tip="一条需求怎么走、AI 出稿、页面怎么分流、问题怎么分档">${ICO('<rect x="3" y="3.5" width="7" height="5" rx="1.3"/><rect x="14" y="15.5" width="7" height="5" rx="1.3"/><path d="M6.5 8.5v4.5a2 2 0 0 0 2 2h5.5"/>')}<span class="n-label">决策流程图</span></button>
 ${ledger ? `<a href="${esc(ledger)}" target="_blank" rel="noreferrer" class="n-ext">${ICO('<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 9.5h17M9.5 9.5V20"/>')}<span class="n-label">台账</span><span class="ext">↗</span></a>` : ""}
 ${weekly ? `<a href="${esc(weekly)}" target="_blank" rel="noreferrer" class="n-ext">${ICO('<path d="M6 3.5h8l4 4V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20Z"/><path d="M9 12h6M9 16h4"/>')}<span class="n-label">本周周报</span><span class="ext">↗</span></a>` : ""}`;
@@ -1309,10 +1970,11 @@ ${weekly ? `<a href="${esc(weekly)}" target="_blank" rel="noreferrer" class="n-e
     <div class="tb-tools">
       <label class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg><input id="q" type="search" placeholder="搜索需求" autocomplete="off" aria-label="搜索需求"></label>
       <span class="updated" id="updated">${hm(new Date())} 更新</span>
+      <button type="button" class="icon-btn" id="sync" aria-label="刷新：重新拉取 Meegle 等状态" data-tip="${esc(syncTip())}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/></svg></button>
     </div>
   </header>
   <main id="board">${lanes}${tableHtml}</main>
-  <div id="parked">${laterHtml}${parkedHtml}</div>
+  <div id="parked">${laterHtml}${parkedHtml}${handedHtml}${statsHtml}</div>
   <p class="foot">开始出稿、发给产品这类要勾选和改问题的操作，按钮会跳到 Slack「设计助手」机器人的那条消息里做。网页上点的和 Slack 里点的是同一套逻辑，两边状态一致。</p>
 </div>
 </div>
@@ -1389,6 +2051,15 @@ function toast(msg, bad) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.className = ""), bad ? 6000 : 3500);
 }
 function busy() { return document.querySelector("dialog[open]") || document.querySelector("details.more[open]"); }
+// ⋯ 菜单默认往上弹；上方放不下就往下弹
+document.addEventListener("toggle", (ev) => {
+  const d = ev.target;
+  if (!(d instanceof HTMLDetailsElement) || !d.classList.contains("more") || !d.open) return;
+  const m = d.querySelector(".menu");
+  if (!m) return;
+  m.classList.remove("down");
+  if (m.closest(".c-acts") && m.getBoundingClientRect().top < 8) m.classList.add("down");
+}, true);
 async function refresh(force) {
   if (!force && busy()) return;
   try {
@@ -1408,7 +2079,7 @@ async function refresh(force) {
 // 大卡：点小卡空白处打开，内容取小卡里的 template
 let detailId = null;
 function renderDetail() {
-  const card = [...document.querySelectorAll(".card")].find((c) => c.dataset.id === detailId);
+  const card = [...document.querySelectorAll(".card, .tpl-holder")].find((c) => c.dataset.id === detailId);
   if (!card) { $("#detail").close(); return; }
   const body = $("#detail-body"); body.innerHTML = "";
   body.appendChild(card.querySelector("template.detail").content.cloneNode(true));
@@ -1418,18 +2089,78 @@ function openDetail(id) {
   if (!$("#detail").open) { $("#detail").showModal(); $("#detail").scrollTop = 0; }
 }
 $("#detail-close").onclick = () => $("#detail").close();
+// 我的请假
+async function openLeave() {
+  const box = document.createElement("div"); box.className = "form lv";
+  const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  const md = (d) => Number(d.slice(5, 7)) + "." + d.slice(8, 10);
+  const render = async () => {
+    const p = await api("/api/leaves");
+    const rows = p.leaves.length
+      ? '<ul class="lv-list">' + p.leaves.map((l) => '<li class="' + (l.past ? "past" : "") + '"><b>' + md(l.start) + (l.end !== l.start ? " ～ " + md(l.end) : "") + '</b><span>' + l.days + ' 个工作日' + (l.note ? " · " + esc(l.note) : "") + (l.past ? " · 已过" : "") + '</span><button type="button" class="c-detail" data-lv-del="' + l.id + '">删掉</button></li>').join("") + "</ul>"
+      : '<p class="pp-cap">还没有登记请假。</p>';
+    box.innerHTML = rows
+      + '<div class="pp-row ss-row lv-add"><label>开始<input type="date" id="lv-start" value="' + p.today + '"></label><label>结束<input type="date" id="lv-end" value="' + p.today + '"></label></div>'
+      + '<label>备注（可不填）<input id="lv-note" placeholder="例如：年假、公司团建、元旦放假" maxlength="40"></label>';
+  };
+  await render();
+  openDlg({ title: "我的请假", sub: "登记请假或公司放假。建议排期、设置排期、往后排算工作日时都会跳过这些日子；不写 Meegle，也不发消息。", body: box, ok: "添加请假", rows: 1 }, async () => {
+    const data = { start: $("#lv-start").value, end: $("#lv-end").value, note: $("#lv-note").value };
+    if (!data.start || !data.end || data.end < data.start) throw new Error("结束日期要晚于开始日期");
+    const j = await api("/api/act", { act: "leave_add", arg: "add", text: JSON.stringify(data) }); toast(j.msg);
+  });
+  $("#dlg-text").style.display = "none";
+  box.addEventListener("click", async (e) => {
+    const del = e.target.closest("[data-lv-del]");
+    if (!del) return;
+    try { const j = await api("/api/act", { act: "leave_del", arg: del.dataset.lvDel }); toast(j.msg); await render(); refresh(true); } catch (err) { toast(err.message, true); }
+  });
+}
+document.addEventListener("click", (e) => { if (e.target.closest("#open-leave")) openLeave(); });
 // 决策流程图（侧栏刷新会被替换，用事件委托）
 document.addEventListener("click", (e) => { if (e.target.closest("#open-flow")) $("#flow").showModal(); });
 // 视图：#all 全部 / #me #pm #ai #done 单列 / #schedule 迭代排期 / #later 已往后排 / #parked 不需要设计
-const ROUTES = { all: "全部需求", me: "轮到你", pm: "等产品回复", ai: "AI 出稿中", done: "待过稿 · 已完成", schedule: "迭代排期", later: "已往后排", parked: "不需要设计" };
+const ROUTES = { all: "需求工作台", schedule: "迭代排期", later: "已往后排", parked: "不需要设计", handed: "已转出", stats: "流水线指标" };
+const LANES_F = ["all", "me", "pm", "ai", "done"];
+let laneF = "all", iterF = "";
+try { laneF = localStorage.getItem("lane-f") || "all"; iterF = localStorage.getItem("iter-f") || ""; } catch {}
+function applyFilters() {
+  laneF = "all";
+  $(".main").dataset.lane = "all";
+  const tabs = [...document.querySelectorAll("[data-iter-f]")];
+  if (iterF && !tabs.some((b) => b.dataset.iterF === iterF)) iterF = "";
+  for (const b of tabs) b.setAttribute("aria-pressed", String(b.dataset.iterF === iterF));
+  for (const c of document.querySelectorAll(".lanes .card")) c.classList.toggle("iter-hide", !!iterF && c.dataset.iter !== iterF);
+  // 数量跟着迭代筛选走
+  const cnt = { all: 0, me: 0, pm: 0, ai: 0, done: 0 };
+  for (const l of ["me", "pm", "ai", "done"]) {
+    const n = [...document.querySelectorAll(".lanes .lane-" + l + " .card")].filter((c) => !c.classList.contains("iter-hide")).length;
+    cnt[l] = n; cnt.all += n;
+    const h = document.querySelector(".lanes .lane-" + l + " h2 .count"); if (h) h.textContent = n;
+  }
+  for (const b of document.querySelectorAll("[data-lane-n]")) b.textContent = cnt[b.dataset.laneN];
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-iter-f]");
+  if (!b) return;
+  iterF = b.dataset.iterF; try { localStorage.setItem("iter-f", iterF); } catch {}
+  applyFilters();
+});
 function applyRoute() {
+  // 旧地址 #me #pm #ai #done：转成工作台 + 状态筛选
+  const h = location.hash.slice(1);
+  if (["me", "pm", "ai", "done"].includes(h)) history.replaceState(null, "", "#all");
   const r = ROUTES[location.hash.slice(1)] ? location.hash.slice(1) : "all";
   $(".main").dataset.route = r;
   $("#view-title").textContent = ROUTES[r];
   document.title = ROUTES[r] + " · 设计助手";
   for (const a of document.querySelectorAll("#nav [data-route]")) a.toggleAttribute("aria-current", a.dataset.route === r);
+  applyFilters();
 }
 window.addEventListener("hashchange", () => { applyRoute(); window.scrollTo(0, 0); });
+const markScroll = () => $(".topbar")?.classList.toggle("scrolled", window.scrollY > 4);
+window.addEventListener("scroll", markScroll, { passive: true });
+markScroll();
 applyRoute();
 // 搜索：按需求名过滤卡片和表格行
 function applySearch() {
@@ -1465,7 +2196,7 @@ window.addEventListener("hashchange", () => { gtScrolled = false; applySv(); });
 applySv();
 // 迭代排期的表格行、甘特图的行：点开详情
 document.addEventListener("click", (e) => {
-  const row = e.target.closest(".tbl .row[data-detail], .gt-row[data-detail]");
+  const row = e.target.closest(".tbl .row[data-detail], .gt-row[data-detail], .sg[data-detail], .sv-list li[data-detail]");
   if (row && !e.target.closest("button,a")) openDetail(row.dataset.detail);
 });
 $("#flow-close").onclick = () => $("#flow").close();
@@ -1513,20 +2244,74 @@ function fmtClock(ms) {
   if (s < 86400) return Math.floor(s / 3600) + " 小时 " + String(Math.floor((s % 3600) / 60)).padStart(2, "0") + " 分";
   return Math.floor(s / 86400) + " 天";
 }
-function tick() { for (const el of document.querySelectorAll("[data-live]")) el.textContent = fmtClock(Date.now() - Date.parse(el.dataset.live)); }
+function tick() { for (const el of document.querySelectorAll("[data-live]")) el.textContent = fmtClock(Date.now() - Date.parse(el.dataset.live)); if (typeof markScroll === "function") markScroll(); }
 setInterval(tick, 1000);
 setInterval(() => refresh(false), 30000);
 
 // 通用输入弹框
 let dlgSubmit = null;
-function openDlg({ title, sub, text, ok, placeholder, rows, body }, onSubmit) {
+function openDlg({ title, sub, text, ok, placeholder, rows, body, noText }, onSubmit) {
   $("#dlg-title").textContent = title; $("#dlg-sub").textContent = sub || "";
   const bd = $("#dlg-body"); bd.innerHTML = ""; if (body) bd.appendChild(body);
-  const ta = $("#dlg-text"); ta.value = text || ""; ta.placeholder = placeholder || ""; ta.rows = rows || 8;
+  const ta = $("#dlg-text"); ta.style.display = ""; ta.value = text || ""; ta.placeholder = placeholder || ""; ta.rows = rows || 8;
   $("#dlg-ok").textContent = ok; $("#dlg-ok").disabled = false; dlgSubmit = onSubmit;
-  $("#dlg").showModal(); ta.focus();
+  if (noText) ta.style.display = "none";
+  $("#dlg").showModal(); if (!noText) ta.focus(); else $("#dlg-ok").focus();
 }
 $("#dlg-cancel").onclick = () => $("#dlg").close();
+// 顶栏刷新：马上轮询一次，后台只读拉 Meegle；转圈直到同步完，再刷新页面
+let syncWatch;
+async function watchSync(first) {
+  clearTimeout(syncWatch);
+  try {
+    const st = await fetch("/api/sync-status", { headers: { "x-board": "1" } }).then((r) => r.json());
+    const btn = $("#sync");
+    if (btn) { btn.classList.toggle("is-spin", !!st.running); btn.dataset.tip = st.tip; }
+    if (st.running) { syncWatch = setTimeout(() => watchSync(false), 3000); return; }
+    if (!first) {
+      await refresh(true);
+      toast(st.last?.error ? "Meegle 没同步上：" + st.last.error : "Meegle 已同步" + (st.last?.failed ? "，" + st.last.failed + " 条没拉到" : ""), !!st.last?.error);
+    }
+  } catch {}
+}
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest("#sync");
+  if (!btn || btn.classList.contains("is-spin")) return;
+  btn.classList.add("is-spin");
+  try { const j = await api("/api/act", { act: "refresh", arg: "all" }); toast(j.msg); await refresh(true); }
+  catch (err) { toast(err.message, true); }
+  watchSync(false);
+});
+watchSync(true);
+/** 搜同事的下拉：输入姓名、拼音或邮箱；↑↓ 选、回车确定。onChoose 返回 true 时清空输入框（用来连续加人） */
+function pickPeople(q, list, recent, onChoose, onInput) {
+  const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  let items = [], cur = -1, seq = 0, tm;
+  const draw = () => {
+    list.hidden = !items.length; q.setAttribute("aria-expanded", String(!!items.length));
+    list.innerHTML = items.map((x, i) => '<li role="option" data-i="' + i + '" class="' + (i === cur ? "on" : "") + '"><b>' + esc(x.name) + '</b><span>' + esc(x.email) + (x.title ? ' · ' + esc(x.title) : '') + '</span></li>').join("");
+  };
+  const choose = (x) => { items = []; draw(); if (onChoose(x)) { q.value = ""; q.focus(); } };
+  q.addEventListener("input", () => {
+    clearTimeout(tm);
+    const v = q.value.trim();
+    onInput?.(v);
+    if (!v) { items = recent; cur = -1; draw(); return; }
+    tm = setTimeout(async () => {
+      const my = ++seq;
+      try { const j = await api("/api/people?q=" + encodeURIComponent(v)); if (my === seq) { items = j.people || []; cur = items.length ? 0 : -1; draw(); } } catch {}
+    }, 200);
+  });
+  q.addEventListener("focus", () => { if (!q.value.trim() && recent.length) { items = recent; cur = -1; draw(); } });
+  q.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); if (cur >= 0 && items[cur]) choose(items[cur]); return; }
+    if (!items.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); cur = (cur + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length; draw(); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); items = []; draw(); }
+  });
+  list.addEventListener("mousedown", (e) => { const li = e.target.closest("li"); if (li) { e.preventDefault(); choose(items[+li.dataset.i]); } });
+  q.addEventListener("blur", () => setTimeout(() => { items = []; draw(); }, 100));
+}
 $("#dlg-form").onsubmit = async (e) => {
   e.preventDefault();
   if (!dlgSubmit) return;
@@ -1605,6 +2390,17 @@ document.addEventListener("click", async (ev) => {
     b.disabled = false;
     return;
   }
+  if (b.dataset.dialog === "sendpm") {
+    b.disabled = true;
+    try {
+      const p = await api("/api/sendpm?wid=" + encodeURIComponent(arg));
+      openDlg({ title: "发给 " + p.to, sub: "预审准备好的问题，确认后机器人私信产品，带「逐条回复」表单。每段一个问题；【】里是 P0 标题，用来对上台账，别改；「- 」开头的是选项，可加可删；整段删掉就是不问这条。", text: p.text, ok: "发给 " + p.to, rows: 14 }, async (text) => {
+        const j = await api("/api/act", { act: "sendpm", arg, text }); toast(j.msg);
+      });
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+    return;
+  }
   if (b.dataset.dialog === "resend") {
     b.disabled = true;
     try {
@@ -1637,10 +2433,138 @@ document.addEventListener("click", async (ev) => {
     });
     return;
   }
+  if (b.dataset.dialog === "passreview") {
+    b.disabled = true;
+    try {
+      const p = await api("/api/pass-plan?job=" + encodeURIComponent(arg));
+      const box = document.createElement("div"); box.className = "form";
+      box.innerHTML = p.meegleOk
+        ? '<label class="pp-check"><input type="checkbox" id="pr-meegle"> 同时在 Meegle 完成「UI/UX 设计」节点</label><p class="pp-cap">有没填的必填项时不会点完成，Slack 会告诉你缺什么</p>'
+        : '<p class="pp-cap">这条不在 Meegle 上，只改看板和台账</p>';
+      openDlg({ title: "过稿通过 · " + p.name, sub: "三方过稿过了：卡片转成「已完成」，台账改「已完成」并记进周报。", body: box, ok: "过稿通过", noText: true }, async () => {
+        const j = await api("/api/act", { act: "pass_review", arg, text: JSON.stringify({ meegle: !!$("#pr-meegle")?.checked }) }); toast(j.msg);
+      });
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+    return;
+  }
+  if (b.dataset.dialog === "changes") {
+    openDlg({ title: "过稿要改", sub: "写下过稿会上的意见，出稿助手在原来的稿子上接着改，改完回到「待快审」。", ok: "按意见改", placeholder: "例如：研发说筛选要放到表头；产品要求批量操作加二次确认", rows: 5 }, async (text) => {
+      const j = await api("/api/act", { act: "redo", arg, text }); toast(j.msg);
+    });
+    return;
+  }
+  if (b.dataset.dialog === "sharereview") {
+    b.disabled = true;
+    try {
+      const p = await api("/api/review-share-plan?job=" + encodeURIComponent(arg));
+      const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+      const box = document.createElement("div"); box.className = "form";
+      box.innerHTML = '<label>发给谁<div class="chips" id="sr-to"></div><div class="ppl"><input id="sr-q" placeholder="加人：搜姓名或邮箱，比如研发" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="sr-list"><ul id="sr-list" class="ppl-list" role="listbox" hidden></ul></div></label>'
+        + (p.noShare ? '<p class="pp-cap">这份稿子还没有分享页，可以先在 ⋯ 里生成分享页再发</p>' : '')
+        + '<p class="pp-cap">私信内容（开头的「Hi，」会换成各自的名字）</p>';
+      const to = [...(p.to || [])];
+      const chips = box.querySelector("#sr-to");
+      const drawTo = () => {
+        chips.innerHTML = to.length ? to.map((x, i) => '<span class="chip">' + esc(x.name) + (x.title ? '<em>' + esc(x.title) + '</em>' : '') + '<button type="button" data-rm="' + i + '" aria-label="移除 ' + esc(x.name) + '">×</button></span>').join("") : '<span class="pp-cap">还没选人</span>';
+      };
+      drawTo();
+      chips.addEventListener("click", (e) => { const r = e.target.closest("[data-rm]"); if (r) { to.splice(+r.dataset.rm, 1); drawTo(); } });
+      openDlg({ title: "发给产品研发看 · " + p.name, sub: "确认后设计助手分别私信每个人，Slack 上不建群。", body: box, text: p.text, ok: "私信发出", rows: 7 }, async (text) => {
+        if (!to.length) throw new Error("至少选一个人");
+        const j = await api("/api/act", { act: "share_review", arg, text: JSON.stringify({ emails: to.map((x) => x.email), text }) }); toast(j.msg);
+      });
+      pickPeople(box.querySelector("#sr-q"), box.querySelector("#sr-list"), [], (x) => { if (!to.some((y) => y.email === x.email)) to.push(x); drawTo(); return true; });
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+    return;
+  }
+  if (b.dataset.dialog === "handoff") {
+    b.disabled = true;
+    try {
+      const p = await api("/api/handoff-plan?wid=" + encodeURIComponent(arg));
+      const box = document.createElement("div"); box.className = "form";
+      const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+      box.innerHTML =
+        '<label>接手的设计师<div class="ppl"><input id="ho-q" placeholder="搜姓名或邮箱，如 zhang" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="ho-list"><input id="ho-email" type="hidden"><ul id="ho-list" class="ppl-list" role="listbox" hidden></ul></div></label>'
+        + '<p class="ppl-pick" id="ho-pick" hidden></p>'
+        + (p.meegleOk
+          ? '<label class="pp-check"><input type="checkbox" id="ho-meegle" checked> Meegle 把「UI & UX」换成 TA（「UI/UX 设计」节点负责人跟着换）</label><label class="pp-check"><input type="checkbox" id="ho-comment" checked> 在 Meegle 评论说明一下，并 @TA</label>'
+          : '<p class="pp-cap">这条不是 Meegle 上的需求，只私信交接信息</p>')
+        + '<p class="pp-cap">私信给 TA 的交接信息（可以改，清空就不私信）</p>';
+      openDlg({ title: "转给其他设计师 · " + p.name, sub: "确认后设计助手私信 TA 交接信息；卡片移到「已转出」，台账改暂停，以后不再预审、不再私信你这条。", body: box, text: p.text, ok: "确认转交", rows: 11 }, async (text) => {
+        const data = { email: $("#ho-email").value.trim(), text, meegle: !!$("#ho-meegle")?.checked, comment: !!$("#ho-comment")?.checked };
+        if (!data.email) throw new Error("从下拉里选一位设计师，或者填完整邮箱");
+        const j = await api("/api/act", { act: "handoff", arg, text: JSON.stringify(data) }); toast(j.msg);
+      });
+      // 搜同事：输入姓名或邮箱，下拉里选；没输入时列出转过的人
+      const q = $("#ho-q"), pick = $("#ho-pick"), email = $("#ho-email");
+      const recent = (p.designers || []).map((d) => ({ name: d.name, email: d.email, title: "转过" }));
+      pickPeople(q, $("#ho-list"), recent, (x) => {
+        email.value = x.email; q.value = x.name;
+        pick.hidden = false; pick.textContent = "转给 " + x.name + "（" + x.email + "）";
+        const ta = document.querySelector("#dlg textarea");
+        if (ta && !ta.dataset.named) { ta.value = ta.value.replace(/^Hi，/, "Hi " + x.name + "，"); ta.dataset.named = "1"; }
+        return false;
+      }, (v) => { email.value = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) ? v : ""; pick.hidden = true; });
+      setTimeout(() => q.focus());
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+    return;
+  }
+  if (b.dataset.dialog === "setsched") {
+    b.disabled = true;
+    try {
+      const p = await api("/api/sched-plan?wid=" + encodeURIComponent(arg));
+      const box = document.createElement("div"); box.className = "form pp";
+      const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+      const md = (d) => Number(d.slice(5, 7)) + "." + d.slice(8, 10);
+      box.innerHTML =
+        '<div class="pp-sum"><div><span>按页面分流估</span><b>约 ' + p.effort + ' 个工作日</b><em>' + esc(p.effortText) + '</em></div>'
+        + '<div><span>' + esc(p.deadlineLabel || "截止") + '</span><b>' + (p.deadline ? md(p.deadline) : "还没定") + '</b>' + (p.suggested ? '<em>建议排期：' + md(p.suggested.start) + '～' + md(p.suggested.end) + '</em>' : "") + '</div></div>'
+        + '<div class="pp-row ss-row"><label>开始<input type="date" id="ss-start" value="' + p.start + '"></label><label>结束<input type="date" id="ss-end" value="' + p.end + '"></label></div>'
+        + '<p class="ss-calc" id="ss-calc"></p>'
+        + (p.meegleOk ? '<label class="pp-check"><input type="checkbox" id="ss-meegle" checked> 同时填进 Meegle「UI/UX 设计」排期</label>' : '<p class="pp-cap">这条不是 Meegle 上的需求，只记在看板上</p>')
+        + (p.current ? '<button type="button" class="c-detail" id="ss-clear">清掉这条的排期</button>' : "");
+      const calc = () => {
+        const s = $("#ss-start").value, e = $("#ss-end").value, out = $("#ss-calc");
+        if (!s || !e || e < s) { out.textContent = "结束日期要晚于开始日期"; out.className = "ss-calc bad"; return; }
+        const off = new Set(p.leaveDates || []); let n = 0, lv = 0;
+        for (let d = new Date(s + "T00:00:00Z"); d <= new Date(e + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 1)) { const w = d.getUTCDay(); if (w && w !== 6) { if (off.has(d.toISOString().slice(0, 10))) lv++; else n++; } }
+        let msg = "共 " + n + " 个工作日" + (lv ? "（已扣掉 " + lv + " 天请假）" : "");
+        const warn = [];
+        if (p.deadline) { const diff = Math.round((Date.parse(p.deadline) - Date.parse(e)) / 864e5); if (diff >= 0) msg += " · 离截止还有 " + diff + " 天"; else warn.push("比" + (p.deadlineLabel || "截止") + "晚 " + (-diff) + " 天"); }
+        if (lv) warn.push("中间有 " + lv + " 天请假");
+        // 和别的排期重叠：逐个算重叠的工作日
+        for (const o of p.others || []) {
+          const days = [];
+          for (let d = new Date((s > o.start ? s : o.start) + "T00:00:00Z"); d <= new Date((e < o.end ? e : o.end) + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + 1)) { const w = d.getUTCDay(); if (w && w !== 6) days.push(d.toISOString().slice(0, 10)); }
+          if (days.length) warn.push("和「" + o.name + "」重叠 " + md(days[0]) + (days.length > 1 ? "～" + md(days[days.length - 1]) : "") + "（" + days.length + " 天）");
+        }
+        out.className = "ss-calc" + (warn.length ? " bad" : "");
+        out.innerHTML = "";
+        out.append(msg);
+        if (warn.length) { const w = document.createElement("span"); w.className = "ss-warn"; w.textContent = "▲ " + warn.join("；") + "。可以照样保存，看板上会标成冲突。"; out.append(w); }
+      };
+      openDlg({ title: (p.current ? "改排期 · " : "设置排期 · ") + p.name, sub: "给这条定设计期。建议排期会把你定的当固定安排，不再给它重新排日期。", body: box, ok: "保存排期", rows: 1 }, async () => {
+        const data = { start: $("#ss-start").value, end: $("#ss-end").value, meegle: !!$("#ss-meegle")?.checked };
+        if (!data.start || !data.end || data.end < data.start) throw new Error("结束日期要晚于开始日期");
+        const j = await api("/api/act", { act: "set_schedule", arg, text: JSON.stringify(data) }); toast(j.msg);
+      });
+      $("#dlg-text").style.display = "none";
+      box.addEventListener("input", calc); calc();
+      $("#ss-clear")?.addEventListener("click", async () => {
+        if (!confirm("清掉这条在看板上的排期？Meegle 上已经填的不会自动清。")) return;
+        try { const j = await api("/api/act", { act: "set_schedule", arg, text: JSON.stringify({ clear: true }) }); toast(j.msg); $("#dlg").close(); refresh(true); } catch (err) { toast(err.message, true); }
+      });
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+    return;
+  }
   if (b.dataset.dialog === "postpone") {
     b.disabled = true;
     try {
-      const p = await api("/api/postpone-plan?wid=" + encodeURIComponent(arg));
+      const p = await api("/api/postpone-plan?wid=" + encodeURIComponent(arg) + (b.dataset.start ? "&start=" + b.dataset.start + "&end=" + b.dataset.end : ""));
       const box = document.createElement("div"); box.className = "form pp";
       const esc = (x) => String(x ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
       box.innerHTML =
@@ -1662,8 +2586,10 @@ document.addEventListener("click", async (ev) => {
     return;
   }
   if (b.dataset.dialog === "redo") {
-    openDlg({ title: "重出", sub: "写一句意见，出稿助手会按意见改结构重出。", ok: "按意见重出", placeholder: "例如：列表改成按状态分组，详情放抽屉里", rows: 4 }, async (text) => {
-      const j = await api("/api/act", { act: "redo", arg, text }); toast(j.msg);
+    const box = document.createElement("div");
+    box.innerHTML = '<label class="pp-check" data-tip="勾了会记进预审准确度，每周复盘时看要不要改预审规则"><input type="checkbox" id="redo-missed"> 这是 PRD 没说清、预审也没问出来的问题</label>';
+    openDlg({ title: "重出", sub: "写一句意见，出稿助手会按意见改结构重出。", body: box, ok: "按意见重出", placeholder: "例如：列表改成按状态分组，详情放抽屉里", rows: 4 }, async (text) => {
+      const j = await api("/api/act", { act: $("#redo-missed").checked ? "redo_missed" : "redo", arg, text }); toast(j.msg);
     });
     return;
   }
@@ -1771,7 +2697,20 @@ font-size:13px;font-weight:550;text-decoration:none;cursor:pointer;white-space:n
 .menu{position:absolute;right:0;top:34px;z-index:5;min-width:190px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:4px;
 box-shadow:0 8px 24px rgba(0,0,0,.12);display:flex;flex-direction:column}
 .item{display:block;text-align:left;background:none;border:0;padding:7px 10px;border-radius:6px;font-size:13px;cursor:pointer;text-decoration:none;white-space:nowrap}
-.item:hover{background:var(--panel)}.item:disabled{color:var(--faint);cursor:default;background:none}
+.item:hover{background:var(--panel)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.chip{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 4px 0 10px;border-radius:13px;background:var(--panel);font-size:12.5px;font-weight:500}
+.chip em{font-style:normal;color:var(--sub);font-weight:400}
+.chip button{border:0;background:none;width:20px;height:20px;border-radius:10px;cursor:pointer;color:var(--sub);font-size:14px;line-height:1}
+.chip button:hover{background:var(--line)}
+.ppl{position:relative;margin-top:6px}.ppl input{width:100%}
+.ppl-list{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:10;margin:0;padding:4px;list-style:none;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.12);max-height:260px;overflow:auto}
+.ppl-list li{display:flex;flex-direction:column;gap:1px;padding:7px 10px;border-radius:6px;cursor:pointer}
+.ppl-list li b{font-size:13px;font-weight:600}.ppl-list li span{font-size:12px;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ppl-list li.on,.ppl-list li:hover{background:var(--panel)}
+.ppl-pick{margin:-4px 0 0;font-size:12px;color:var(--ok, var(--sub))}
+.m-group{display:flex;flex-direction:column}.m-group+.m-group{border-top:1px solid var(--line);margin-top:4px;padding-top:4px}
+.m-head{margin:0;padding:4px 10px 1px;font-size:11px;color:var(--faint);font-weight:500}.item:disabled{color:var(--faint);cursor:default;background:none}
 .card footer{display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:8px}
 .card footer .steps{cursor:help}
 .steps{display:flex;gap:3px}
@@ -1838,6 +2777,7 @@ dialog::backdrop{background:rgba(20,20,18,.35)}
 .d-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px!important;color:var(--faint);word-break:break-all}
 .d-wrap .acts{margin-top:4px;padding-top:4px}
 .d-more{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.d-more .m-group{flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;width:100%}.d-more .m-group+.m-group{margin-top:2px;padding-top:6px}.d-more .m-head{padding:0;width:64px;flex:none}
 .d-more .btn{height:28px;font-size:12.5px;font-weight:500;color:var(--sub)}
 .d-shots{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:4px}
 .d-table{width:100%;border-collapse:collapse;font-size:13px}
@@ -2007,6 +2947,12 @@ dialog::backdrop{background:rgba(20,20,18,.35)}
 .c-hint{margin:0 0 10px;font-size:12px;color:var(--sub);line-height:1.55}
 .c-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .c-acts.is-mine{margin:10px 0 0 20px}
+/* 放不下时先缩状态（把时长挤掉），再缩次按钮；短按钮至少放得下两个字 */
+.c-acts.is-mine > .pill{flex:0 6 auto;min-width:3.6em;overflow:hidden}
+.c-acts.is-mine > .pill .t{overflow:hidden;text-overflow:ellipsis}
+.c-acts .btn:not(.primary){min-width:min(5.2em,max-content)}
+.c-foot.is-meta{margin-top:8px}
+.c-foot.is-meta .c-meta{gap:12px}
 .card.is-open .c-acts.is-mine{margin-top:12px}
 .c-sp{flex:1}
 .c-acts{flex-wrap:nowrap;min-width:0}
@@ -2016,13 +2962,30 @@ dialog::backdrop{background:rgba(20,20,18,.35)}
 .c-acts .btn .ext{display:inline}
 .c-top h3{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .c-more .c-detail{display:block;margin:0 0 10px}
-.c-link{font-size:12px;color:var(--sub);text-decoration:none;white-space:nowrap}
-.c-link:hover{color:var(--ink)}
+.c-attach{display:flex;align-items:center;gap:10px;width:calc(100% - 20px);margin:10px 0 0 20px;padding:7px 10px 7px 7px;border:1px solid var(--line);border-radius:11px;
+background:color-mix(in srgb,var(--panel) 45%,var(--card));color:var(--ink);text-decoration:none;text-align:left;font:inherit;cursor:pointer;transition:border-color .12s,background .12s,box-shadow .12s}
+.c-attach:hover{border-color:color-mix(in srgb,var(--accent) 55%,var(--line));background:var(--card);box-shadow:0 2px 8px rgba(0,0,0,.06)}
+.c-attach.is-static{cursor:default}
+.at-thumb{flex:none;width:56px;height:38px;border-radius:7px;overflow:hidden;background:var(--panel);border:1px solid var(--line);display:grid;place-items:center;color:var(--faint)}
+.at-thumb img{width:100%;height:100%;object-fit:cover;object-position:top left;display:block}
+.at-thumb svg{width:20px;height:20px}
+.at-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.at-main b{font-size:13px;font-weight:600}
+.at-main span{font-size:11.5px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.at-go{flex:none;width:24px;height:24px;border-radius:7px;display:grid;place-items:center;color:var(--sub);font-size:13px}
+.c-attach:hover .at-go{color:var(--accent);background:var(--accent-bg)}
+@media (max-width:700px){.c-attach{margin-left:0;width:100%}}
+.c-link{display:inline-flex;align-items:center;gap:5px;height:24px;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);
+font-size:12px;font-weight:550;color:var(--ink);text-decoration:none;white-space:nowrap;transition:border-color .12s,color .12s,background .12s}
+.c-link svg{width:13px;height:13px;flex:none}
+.c-link .ext{font-size:10.5px;opacity:.6}
+.c-link:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-bg)}
+.c-foot .c-meta{flex-wrap:wrap;row-gap:4px}
 .c-meta{gap:10px}
 .c-detail{background:none;border:0;padding:0;font-size:12.5px;color:var(--sub);cursor:pointer}
 .c-detail:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
 .c-acts .more{margin-left:0}
-.c-acts .menu{top:auto;bottom:34px}
+.c-acts .menu{top:auto;bottom:34px}.c-acts .menu.down{top:34px;bottom:auto}
 .btn{height:30px;border-radius:9px}
 .btn.primary{background:var(--ink);color:var(--card);border-color:transparent}
 .btn.primary:hover{filter:none;opacity:.88}
@@ -2032,7 +2995,7 @@ dialog::backdrop{background:rgba(20,20,18,.35)}
 #board.view-list .lanes{grid-template-columns:minmax(0,1fr)!important;gap:16px}
 #board.view-list .lane.is-empty{display:none}
 #board.view-list .c-desc{-webkit-line-clamp:1}
-@media (max-width:700px){.shell{padding:8px 8px 12px;border-radius:14px}.c-desc,.c-foot,.c-acts.is-mine{margin-left:0}}
+@media (max-width:700px){.shell{padding:8px 8px 12px;border-radius:14px}.c-desc,.c-foot,.c-acts.is-mine,.c-tags{margin-left:0}}
 .pp-sum{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:4px}
 .pp-sum div{background:var(--bg);border-radius:9px;padding:9px 11px;display:flex;flex-direction:column;gap:2px}
 .pp-sum span{font-size:11.5px;color:var(--faint)}.pp-sum b{font-size:14px;color:var(--ink)}.pp-sum em{font-style:normal;font-size:11.5px;color:var(--sub);line-height:1.5}
@@ -2080,7 +3043,9 @@ body[data-mask="1"] .c-acts .btn,body[data-mask="1"] .menu .item{opacity:.55}
 .side-link{font-size:12px;color:var(--faint);text-decoration:none;text-align:center}.side-link:hover{color:var(--ink)}
 .main{min-width:0;padding:0 28px 40px}
 .topbar{position:sticky;top:0;z-index:4;display:flex;justify-content:space-between;align-items:center;gap:20px;padding:16px 0 14px;margin-bottom:16px;
-background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:box-shadow .15s}
+/* 顶栏平时不画分割线，滚动后内容从下面经过时才加一道淡阴影 */
+.topbar.scrolled{box-shadow:0 1px 0 var(--line),0 6px 16px -10px rgba(0,0,0,.18)}
 .tb-title h1{font-size:19px;margin:0 0 3px;display:flex;align-items:center}
 .tb-title .sum{font-size:13px}.tb-title .sum b{font-size:14px}.tb-title .chase{margin-top:2px;font-size:12.5px}
 .tb-tools{display:flex;align-items:center;gap:14px;flex:none}
@@ -2090,22 +3055,86 @@ background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10p
 .search input{border:0;outline:0;background:none;font:inherit;font-size:13px;color:var(--ink);width:100%}
 .search input::placeholder{color:var(--faint)}
 .updated{font-size:12px;white-space:nowrap}
+.icon-btn{width:30px;height:30px;display:grid;place-items:center;border:0;background:none;border-radius:8px;color:var(--sub);cursor:pointer;flex:none}
+.icon-btn:hover{background:var(--panel);color:var(--ink, inherit)}
+.icon-btn svg{width:16px;height:16px}
+.icon-btn.is-spin{color:var(--accent, var(--sub));cursor:default}
+.icon-btn.is-spin svg{animation:sync-spin 1s linear infinite}
+@keyframes sync-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.icon-btn.is-spin svg{animation-duration:3s}}
 .q-hide{display:none!important}
 /* 视图切换 */
 .sched-view,.side-view{display:none}
 #parked{display:none}
 .main[data-route="schedule"] .shell{display:none}
 .main[data-route="schedule"] .sched-view{display:block}
-.main[data-route="later"] #board,.main[data-route="parked"] #board{display:none}
-.main[data-route="later"] #parked,.main[data-route="parked"] #parked{display:block}
-.main[data-route="later"] .later-view,.main[data-route="parked"] .parked-view{display:block}
-.main:is([data-route="me"],[data-route="pm"],[data-route="ai"],[data-route="done"]) .shell-head{display:none}
-.main:is([data-route="me"],[data-route="pm"],[data-route="ai"],[data-route="done"]) .lanes{grid-template-columns:minmax(0,1fr)!important}
-.main:is([data-route="me"],[data-route="pm"],[data-route="ai"],[data-route="done"]) .lane h2{display:none}
-.main:is([data-route="me"],[data-route="pm"],[data-route="ai"],[data-route="done"]) .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));align-items:start}
-.main[data-route="me"] .lane:not(.lane-me),.main[data-route="pm"] .lane:not(.lane-pm),.main[data-route="ai"] .lane:not(.lane-ai),.main[data-route="done"] .lane:not(.lane-done){display:none}
-.main:is([data-route="me"],[data-route="pm"],[data-route="ai"],[data-route="done"]) .lane.is-empty{display:block}
-.main:is([data-route="me"],[data-route="pm"],[data-route="ai"],[data-route="done"]) .l-empty{padding:40px 0;text-align:center;font-size:13.5px}
+.main[data-route="later"] #board,.main[data-route="parked"] #board,.main[data-route="handed"] #board,.main[data-route="stats"] #board{display:none}
+.main[data-route="later"] #parked,.main[data-route="parked"] #parked,.main[data-route="handed"] #parked,.main[data-route="stats"] #parked{display:block}
+.main[data-route="later"] .later-view,.main[data-route="parked"] .parked-view,.main[data-route="handed"] .handed-view,.main[data-route="stats"] .stats-view{display:block}
+.st-scope{margin:0 0 14px;color:var(--sub);font-size:13px}
+.st-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.st-tile{display:flex;flex-direction:column;gap:6px;padding:16px;background:var(--card);border:1px solid var(--line);border-radius:14px;cursor:help}
+.st-label{font-size:13px;color:var(--sub)}
+.st-value{font-size:30px;font-weight:600;line-height:1.1;color:var(--ink);letter-spacing:-.01em}
+.st-sub{font-size:12.5px;color:var(--faint);line-height:1.5}
+.st-flag{display:inline-block;margin-right:6px;padding:0 6px;border-radius:6px;font-size:11.5px;font-weight:600;color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent)}
+.st-warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+.st-h{margin:24px 0 10px;font-size:14px;font-weight:600;color:var(--ink)}
+.st-week{display:flex;flex-wrap:wrap;gap:10px;list-style:none;margin:0;padding:0}
+.st-week li{display:flex;align-items:baseline;gap:6px;padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.st-week b{font-size:20px;font-weight:600;color:var(--ink)}.st-week span{font-size:13px;color:var(--sub)}
+.st-how{margin:18px 0 0;color:var(--faint);font-size:12.5px}
+.st-h-big{margin-top:40px;padding-top:24px;border-top:1px solid var(--line);font-size:16px}
+.cr-weeks{margin-top:14px}
+.st-h-top{margin-top:0;font-size:16px}
+.dg-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.dg-row{display:grid;grid-template-columns:minmax(0,1fr) 140px 120px 110px;align-items:center;gap:16px;padding:14px 16px;background:var(--card);border:1px solid var(--line);border-radius:12px;cursor:help}
+.dg-main{display:flex;flex-direction:column;gap:3px;min-width:0}
+.dg-label{font-size:14px;color:var(--ink)}.dg-hint{font-size:12.5px;color:var(--faint)}
+.dg-bar{height:6px;border-radius:3px;background:color-mix(in srgb,var(--ink) 8%,transparent);overflow:hidden}
+.dg-bar i{display:block;height:100%;background:var(--sub);border-radius:3px}
+.dg-num{display:flex;flex-direction:column;font-size:20px;font-weight:600;color:var(--ink);line-height:1.2}.dg-num small{font-size:12px;font-weight:400;color:var(--faint)}
+.dg-st{justify-self:end;font-size:12px;font-weight:600;padding:2px 8px;border-radius:6px;color:var(--sub);background:color-mix(in srgb,var(--ink) 6%,transparent)}
+.dg-ready .dg-st{color:var(--ok,#1a7f4b);background:color-mix(in srgb,var(--ok,#1a7f4b) 14%,transparent)}.dg-ready .dg-bar i{background:var(--ok,#1a7f4b)}
+.dg-far .dg-st{color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,transparent)}
+@media (max-width:720px){.dg-row{grid-template-columns:1fr auto}.dg-bar{grid-column:1/-1;order:3}}
+.cr-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.cr-list li{display:flex;align-items:center;gap:12px;padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:12px}
+.cr-list li.cr-dismissed,.cr-list li.cr-exam{opacity:.62}
+.cr-main{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}
+.cr-kind{font-size:12px;font-weight:600;color:var(--ink);padding:1px 7px;border-radius:6px;background:color-mix(in srgb,var(--ink) 7%,transparent)}
+.cr-name{font-size:13.5px;color:var(--ink)}.cr-when{font-size:12px;color:var(--faint)}
+.cr-detail{flex-basis:100%;margin:2px 0 0;font-size:12.5px;color:var(--sub);line-height:1.55}
+.cr-st{font-size:12px;color:var(--faint);white-space:nowrap}
+.cr-acts{display:flex;gap:6px;flex:none}
+@media (max-width:720px){.cr-list li{flex-wrap:wrap}.cr-acts{width:100%}}
+.main[data-route="all"]:is([data-lane="me"],[data-lane="pm"],[data-lane="ai"],[data-lane="done"]) .lanes{grid-template-columns:minmax(0,1fr)!important}
+.main[data-route="all"]:is([data-lane="me"],[data-lane="pm"],[data-lane="ai"],[data-lane="done"]) .lane h2{display:none}
+.main[data-route="all"]:is([data-lane="me"],[data-lane="pm"],[data-lane="ai"],[data-lane="done"]) .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));align-items:start}
+.main[data-route="all"][data-lane="me"] .lane:not(.lane-me),.main[data-route="all"][data-lane="pm"] .lane:not(.lane-pm),.main[data-route="all"][data-lane="ai"] .lane:not(.lane-ai),.main[data-route="all"][data-lane="done"] .lane:not(.lane-done){display:none}
+.main[data-route="all"]:is([data-lane="me"],[data-lane="pm"],[data-lane="ai"],[data-lane="done"]) .lane.is-empty{display:block}
+.main[data-route="all"]:is([data-lane="me"],[data-lane="pm"],[data-lane="ai"],[data-lane="done"]) .l-empty{padding:40px 0;text-align:center;font-size:13.5px}
+/* 请假 */
+.gt-leave{position:absolute;top:0;bottom:0;width:var(--w);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--warn) 16%,transparent) 0 4px,transparent 4px 8px);pointer-events:auto}
+.gt-day.lv{color:var(--warn);font-weight:600}
+.sum-leave{display:inline-block;margin-left:12px;font-size:12px;font-weight:600;color:var(--warn);background:var(--warn-bg);border-radius:6px;padding:1px 8px;cursor:help}
+.lv-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+.lv-list li{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:9px;background:var(--bg)}
+.lv-list li b{font-size:13.5px;font-variant-numeric:tabular-nums}.lv-list li span{flex:1;font-size:12.5px;color:var(--sub)}
+.lv-list li.past{opacity:.6}
+.lv-add{margin-top:4px}
+/* 工作台筛选 */
+.shell-head{flex-wrap:wrap;gap:10px}
+.flt{display:inline-flex;flex-wrap:wrap;gap:2px;background:color-mix(in srgb,var(--ink) 6%,transparent);border-radius:10px;padding:3px}
+.flt button{display:inline-flex;align-items:center;gap:6px;border:0;background:none;padding:5px 11px;border-radius:8px;font-size:12.5px;color:var(--sub);cursor:pointer;white-space:nowrap}
+.flt button:hover{color:var(--ink)}
+.flt button[aria-pressed="true"]{background:var(--card);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.flt button[aria-pressed="true"] b{color:var(--sub)}
+.flt b{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}
+.f-ico{width:14px;height:14px}
+.flt-r{display:flex;align-items:center;gap:10px;margin-left:auto}
+.iter-hide{display:none!important}
+.main[data-route="all"]:is([data-lane="me"],[data-lane="pm"],[data-lane="ai"],[data-lane="done"]) .seg{display:none}
 /* 表格 */
 .tbl-wrap{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:auto}
 .tbl{width:100%;border-collapse:collapse;font-size:13px}
@@ -2175,11 +3204,57 @@ background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10p
 .gt-mk.past{background:var(--danger)}.gt-mk.today{background:var(--warn)}.gt-mk.soon{background:var(--accent)}
 .gt-s{position:absolute;top:50%;width:2px;height:22px;margin:-11px 0 0 -1px;background:var(--ink);border-radius:1px;pointer-events:auto;z-index:2}
 @media (max-width:900px){.gt-grid{--lab:170px}.gt-st{display:none}}
+/* 建议排期 */
+.sug{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:0 0 6px;margin-bottom:14px}
+.sug summary{list-style:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 16px 10px;cursor:pointer}
+.sug summary::-webkit-details-marker{display:none}
+.sug-t{font-size:14.5px;font-weight:650}
+.sug-sum{flex:1;font-size:13px;color:var(--sub)}.sug-sum b{color:var(--ink)}.sug-sum .sug-bad{color:var(--danger)}
+.sug-how{margin:0 16px 8px;font-size:12px;color:var(--faint);line-height:1.6}
+.sg-list{list-style:none;margin:0;padding:0}
+.sg{display:grid;grid-template-columns:26px minmax(0,2.2fr) 120px 110px 84px minmax(0,2fr) auto;gap:12px;align-items:center;padding:9px 16px;border-top:1px solid color-mix(in srgb,var(--line) 70%,transparent);font-size:13px;cursor:pointer}
+.sg:hover{background:color-mix(in srgb,var(--ink) 3%,transparent)}
+.sg-n{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;background:var(--panel);font-size:11.5px;font-weight:700;color:var(--sub)}
+.sg-name{display:flex;align-items:center;gap:7px;min-width:0;font-weight:550}.sg-name span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sg-name .c-ico{margin-top:0}
+.sg-when{font-variant-numeric:tabular-nums;white-space:nowrap}.sg-when em{font-style:normal;color:var(--faint);margin-left:6px;font-size:12px}
+.sg-dl{color:var(--sub);font-size:12.5px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.sg-fit{font-size:12px;font-weight:600;border-radius:6px;padding:1px 8px;justify-self:start;white-space:nowrap}
+.f-ok .sg-fit{color:var(--ok);background:var(--ok-bg)}.f-tight .sg-fit{color:var(--warn);background:var(--warn-bg)}
+.f-late .sg-fit,.f-overdue .sg-fit{color:var(--danger);background:var(--danger-bg)}.f-free .sg-fit{color:var(--sub);background:var(--panel)}
+.sg-adv{font-size:12.5px;color:var(--sub);min-width:0}
+.sg-act{justify-self:end}.sg-act .btn{height:28px;font-size:12.5px}
+.gt-ghost{position:absolute;top:50%;height:22px;margin-top:-11px;border-radius:8px;border:1.5px dashed var(--ink);opacity:.45;pointer-events:auto;z-index:1}
+.gt-ghost.f-late,.gt-ghost.f-overdue{border-color:var(--danger);opacity:.7}
+.gt-ghost.is-set{border-style:solid;border-width:2px;opacity:.8}
+.c-sched{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--sub);white-space:nowrap;font-variant-numeric:tabular-nums;cursor:help}
+.c-sched.m-failed{color:var(--danger)}
+.ss-row{grid-template-columns:repeat(2,minmax(0,1fr))}
+.ss-warn{display:block;margin-top:4px;font-weight:500;line-height:1.55}
+.c-sched.is-clash{color:var(--danger);font-weight:600}
+.rv-nudge{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;padding:7px 8px 7px 12px;border-radius:10px;background:var(--warn-bg);border:1px solid color-mix(in srgb,var(--warn) 30%,transparent)}
+.rv-t{font-size:13px;font-weight:650;color:var(--warn)}
+.rv-r{flex:1 1 10em;min-width:10em;font-size:12.5px;color:var(--ink);white-space:pre-line;cursor:help}
+.rv-nudge .btn{height:26px;font-size:12px;padding:0 10px}
+.sum-clash{display:inline-block;margin-left:10px;font-size:12px;font-weight:600;color:var(--danger);background:var(--danger-bg);border-radius:6px;padding:1px 8px;text-decoration:none;white-space:pre-line}
+.sum-clash:hover{filter:brightness(.97)}
+.gt-loadrow{display:grid;grid-template-columns:var(--lab) calc(var(--n) * var(--w));border-bottom:1px solid var(--line);position:relative;z-index:1}
+.gt-loadrow .gt-lab{height:26px;font-size:11.5px;color:var(--faint);gap:6px}
+.gt-loadrow .gt-lab em{font-style:normal;width:15px;height:15px;border-radius:50%;border:1px solid var(--line);display:grid;place-items:center;font-size:10px;cursor:help}
+.gt-load{display:flex;align-items:center;height:26px}
+.ld{flex:none;width:var(--w);height:16px;display:grid;place-items:center;font-size:10.5px;font-weight:700;font-variant-numeric:tabular-nums;border-radius:4px;cursor:default}
+.ld.one{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}
+.ld.hot{background:var(--danger);color:#fff;cursor:help}
+.gt-clash{position:absolute;top:50%;height:24px;margin-top:-12px;width:var(--w);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--danger) 45%,transparent) 0 3px,transparent 3px 6px);border-top:2px solid var(--danger);border-bottom:2px solid var(--danger);z-index:2;pointer-events:auto}
+.ss-calc{margin:0!important;font-size:12.5px!important;color:var(--sub)!important}.ss-calc.bad{color:var(--danger)!important}
+.lg-ghost{display:inline-block;width:18px;height:10px;border-radius:4px;border:1.5px dashed var(--ink);opacity:.5}
+@media (max-width:1100px){.sg{grid-template-columns:26px minmax(0,1fr) auto;row-gap:4px}.sg-when,.sg-dl,.sg-fit,.sg-adv{grid-column:2}.sg-act{grid-column:3;grid-row:1}}
 /* 已往后排 / 不需要设计 */
 .sv-h{display:none}.sv-h span{font-size:13px;color:var(--faint);font-weight:500}
 .sv-list{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:14px}
 .sv-list li{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
 .sv-list li:last-child{border-bottom:0}
+.sv-list li[data-detail]{cursor:pointer}.sv-list li[data-detail]:hover{background:color-mix(in srgb,var(--ink) 3%,transparent)}
 .sv-empty{padding:40px 16px;text-align:center;color:var(--faint);font-size:13.5px;background:var(--card);border:1px dashed var(--line);border-radius:14px;margin:0}
 .foot{margin-top:24px}
 @media (max-width:900px){
@@ -2196,8 +3271,12 @@ background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10p
   .search{width:auto}
 }
 /* 需求类型（页面分流） */
-.c-tags{flex:none;display:flex;gap:4px;align-items:center;margin-top:2px}
+.c-tags{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:6px 0 0 22px}
 .c-tags .c-iter{margin-top:0}
+.c-node{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--sub);border:1px solid var(--line);border-radius:6px;padding:0 6px;line-height:19px;white-space:nowrap;cursor:help}
+.c-node svg{width:12px;height:12px;opacity:.7}
+.c-node em{font-style:normal;color:var(--faint);margin-left:1px}
+.c-node.is-design{color:var(--ink)}
 .c-tri{flex:none;font-size:11.5px;font-weight:600;border-radius:6px;padding:0 6px;line-height:19px;white-space:nowrap;cursor:help}
 .tri-deep{color:var(--danger);background:var(--danger-bg)}
 .tri-down{color:var(--warn);background:var(--warn-bg)}
@@ -2273,11 +3352,48 @@ export function startBoard(actions: BoardActions) {
         if (!p || !type || !existsSync(p)) return res.writeHead(404).end();
         return res.writeHead(200, { "content-type": type, "cache-control": "max-age=300" }).end(readFileSync(p));
       }
+      if (url.pathname === "/api/leaves") {
+        const st = loadState();
+        const t = todayYmd();
+        const list = (st.leaves ?? []).filter((l) => l.end >= shiftDay(t, -30)).map((l) => {
+          let n = 0;
+          for (let d = l.start; d <= l.end; d = shiftDay(d, 1)) if (!isWeekend(d)) n++;
+          return { ...l, days: n, past: l.end < t };
+        });
+        return json(res, 200, { ok: true, leaves: list, today: t });
+      }
+      if (url.pathname === "/api/people") {
+        const q = (url.searchParams.get("q") ?? "").slice(0, 40);
+        if (MASK) return json(res, 200, { ok: true, people: q ? [{ name: "测试设计师 A", email: "designer-a@example.com", title: "UX 设计" }, { name: "测试设计师 B", email: "designer-b@example.com", title: "UI 设计" }] : [] });
+        return json(res, 200, { ok: true, people: await actions.searchPeople(q) });
+      }
+      if (url.pathname === "/api/review-share-plan") {
+        const p = reviewSharePlan(url.searchParams.get("job") ?? "");
+        if (MASK) return json(res, 200, { ok: true, ...p, name: "测试需求", text: "Hi，「测试需求」的设计稿出好了，想约个时间一起过一下：\n• 分享页：https://example.com/share", to: p.to.map(() => ({ name: "测试产品", email: "pm@example.com", title: "产品" })) });
+        return json(res, 200, { ok: true, ...p });
+      }
+      if (url.pathname === "/api/pass-plan") {
+        const d = loadState().drafts?.[url.searchParams.get("job") ?? ""];
+        if (!d) throw new Error("找不到这份稿子");
+        const wid = d.job.work_item_id;
+        const it = (readShadow()?.items[wid] ?? {}) as Record<string, any>;
+        return json(res, 200, { ok: true, name: MASK ? "测试需求" : d.job.req_name, meegleOk: /^\d+$/.test(wid) || /^\d+$/.test(String(it.meegle_id ?? "")) });
+      }
+      if (url.pathname === "/api/sync-status") return json(res, 200, { ok: true, ...syncStatus(), tip: syncTip() });
+      if (url.pathname === "/api/handoff-plan") {
+        return json(res, 200, { ok: true, ...handoffPlan(url.searchParams.get("wid") ?? "") });
+      }
+      if (url.pathname === "/api/sched-plan") {
+        return json(res, 200, { ok: true, ...schedPlan(url.searchParams.get("wid") ?? "") });
+      }
       if (url.pathname === "/api/postpone-plan") {
-        return json(res, 200, { ok: true, ...postponePlan(url.searchParams.get("wid") ?? "") });
+        return json(res, 200, { ok: true, ...postponePlan(url.searchParams.get("wid") ?? "", { start: url.searchParams.get("start") ?? undefined, end: url.searchParams.get("end") ?? undefined }) });
       }
       if (url.pathname === "/api/draft-plan") {
         return json(res, 200, { ok: true, ...(await actions.draftPlan(url.searchParams.get("wid") ?? "")) });
+      }
+      if (url.pathname === "/api/sendpm") {
+        return json(res, 200, { ok: true, ...(await actions.sendPmPreview(url.searchParams.get("wid") ?? "")) });
       }
       if (url.pathname === "/api/resend") {
         return json(res, 200, { ok: true, ...(await actions.resendPreview(url.searchParams.get("wid") ?? "")) });

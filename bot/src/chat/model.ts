@@ -78,6 +78,8 @@ export interface Messenger {
   /** 给人看的平台名，例如「Slack」「飞书」 */
   readonly name: string;
   userByEmail(email: string): Promise<{ id: string; name?: string } | undefined>;
+  /** 同事列表（转交时按姓名 / 邮箱搜），拿不到时返回空数组 */
+  listPeople(): Promise<{ name: string; email: string; title: string }[]>;
   /** 和某人的私聊会话 id */
   dm(userId: string): Promise<string>;
   /** to 可以是会话 id，也可以是用户 id */

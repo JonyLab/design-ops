@@ -21,6 +21,7 @@
 | 发出稿截图 | 获取与上传图片或文件资源（`im:resource`） |
 | 按邮箱找到设计师和产品 | 通过手机号或邮箱获取用户 ID（`contact:user.id:readonly`） |
 | 显示产品的名字（催一下时称呼对方） | 获取用户基本信息（`contact:user.base:readonly`） |
+| （可选）看板「转给其他设计师」按姓名搜同事 | 获取部门基础信息、获取用户邮箱信息（`contact:department.base:readonly`、`contact:user.email:readonly`）。不开也能用，转交时手填对方邮箱 |
 
 ## 3. 配回调
 

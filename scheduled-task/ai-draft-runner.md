@@ -37,6 +37,7 @@ description: 工作日每 10 分钟领一个「设计助手」机器人排的出
 - 读 report_path 的完整报告：需求速览、结论、P0/P1、页面分流表（每页的出稿说明、覆盖度、依据）、研发待定。
 - 从 ~/Projects/design-system（只读）读 `CLAUDE.md`、`docs/design-collab-workflow.md` 第 2 节（出稿说明 6 项、各格子怎么出稿、出稿规则）和 `.claude/skills/prd-review/references/systems.md`（系统登记表），了解页面属于哪个系统、该长什么样。
 - 有 answers：被 P0 卡住的页面按答复的结论出，在说明里写清依据。有 note、feedback：优先满足。feedback 是对上一版的意见，重出时**按意见改结构，不要在原结构上修修补补**。
+- **有 qc_fix（机器质检退回）**：上一版缺东西，qc_fix 列的就是缺什么（例如少出了哪几页、截图文件找不到、分享页或 demo 打不开）。这次**只补齐这些，不改已有页面的设计**：接着 canvas_url 那张画布，补出缺的页；截图、分享页、demo 按第 3、4 步重新导出、重新传（slug 不变）。feedback 在这种任务里是更早一次的意见，已经满足过，不要再按它改结构。交结果前逐条对照 qc_fix 自查。
 - 报告的默认假设（P1、研发待定）照报告里给的建议出，在说明里列出来。
 
 ## 第 2 步：出稿（只出 pages 里列的页面）
@@ -106,8 +107,17 @@ description: 工作日每 10 分钟领一个「设计助手」机器人排的出
  "share_url":"<分享平台分享页地址>",
  "demo_url":"<可操作 demo 地址，以 /frame 结尾>",
  "preview":{"url":"<demo_url>"},
+ "self_review":{"verdict":"approve 或 redo","reason":"一两句理由"},
  "finished_at":"<ISO 时间>"}
 ```
+**self_review（自评）**：写结果前，假设你是设计师在快审，看自己的截图回答「这一版我会点快审通过还是重出」。这只用来和设计师的实际选择对比、算一致率，不影响流程，所以**照实判断，别给自己放水**。下面任何一条成立就写 redo，reason 写最主要的那条：
+- 任务 pages 里有页面没出，或某屏截不到、看不清；
+- 有产品答复（answers）的地方没按答复出，或被 P0 卡住的结构还是按猜的出；
+- 这是重出（有 feedback）而意见没有全部落实；
+- 关键状态缺了（空、加载、校验错误、危险操作确认里该有的没有）；
+- 页面正文里出现了说明、假设、待确认这类评审辅助文字，或用了设计系统以外的配色、组件；
+- 深度介入页的几个方向其实只是换了颜色或位置，结构没有不同。
+都不成立写 approve，reason 写这版最可能被挑的一点。拿不准就写 redo。
 Figma 页的 pages[].method 写 "figma"，pages[].url 填 Figma 链接。没有 Claude Design 页时不填 canvas_url。不填 branch、worktree、commit、checks。然后把 running/<id>.json 移到 done/。
 任何一步失败导致没有可看的稿子：写 `{"job_id","status":"error","error":"<哪一步、什么原因、设计师要做什么>","canvas_url"（已经建了画布就带上）,"finished_at"}`，同样把任务移到 done/。机器人会私信设计师并带「重试」按钮。
 

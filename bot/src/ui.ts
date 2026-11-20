@@ -1,7 +1,8 @@
 // 消息和表单的样子（和聊天平台无关，见 chat/model.ts）。原则：每条消息一个主按钮、最多 3 个，其余进「⋯」。
 import { actions, btn, ctx, link, md, urlBtn, type Block, type Btn, type Field, type Form, type Opt } from "./chat/model";
 import type { DraftEntry, Page, ReqEntry, Request, ReviewEntry } from "./types";
-import { trunc } from "./store";
+import { isRisky } from "./review-check";
+import { isTest as isTestId, trunc } from "./store";
 
 export function questionLines(qs: Request["questions"]): string {
   return qs
@@ -64,6 +65,11 @@ function draftLine(d?: DraftEntry): string {
 export function reviewBlocks(e: ReviewEntry, req: ReqEntry | undefined, draft: DraftEntry | undefined, superseded = false): Block[] {
   const r = e.review;
   const blocks: Block[] = [md(`*${r.title}*\n这是什么：${r.one_liner}\n下一步：${r.next_step}`)];
+  if (e.check_problems?.length) {
+    const how = r.work_item_id.startsWith("test-") ? "测试数据，不退回重审" : "已自动重审过一次";
+    const hint = e.check_problems.some(isRisky) ? "\n发给产品、开始出稿前，先点「预审详情」核对 P0 和页面。" : "";
+    blocks.push(ctx(`⚠️ 质检没过（${how}）：\n${e.check_problems.map((p) => `• ${p}`).join("\n")}${hint}`));
+  }
   if (r.p0.length)
     blocks.push(md(`*要产品先定（P0）*\n${r.p0.map((p, i) => `${i + 1}. *${p.short}*：${p.detail}`).join("\n")}`));
   const answered = new Set<string>();
@@ -197,7 +203,9 @@ export function draftStatusBlocks(d: DraftEntry): Block[] {
     d.status === "running" ? "🛠 AI 正在出稿" : d.status === "cancelled" ? "已取消出稿" : d.status === "queued" ? "🛠 出稿任务已排队" : "🛠 出稿任务";
   const pages = j.pages.map((p) => `${p.name}${p.variants > 1 ? `（${p.variants} 版对比）` : ""}`).join("、");
   const blocks: Block[] = [
-    md(`*${head} · ${j.req_name}*\n${pages}${j.feedback ? `\n重出意见：${j.feedback}` : ""}`),
+    md(
+      `*${head} · ${j.req_name}*\n${pages}${j.qc_fix ? `\n上一版质检没过，正在补：${j.qc_fix.join("；")}` : j.feedback ? `\n重出意见：${j.feedback}` : ""}`,
+    ),
     ctx(
       d.status === "queued"
         ? "出稿助手每 10 分钟领一次任务，一般 20～40 分钟出完，出完私信你截图。"
@@ -231,6 +239,12 @@ export function draftResultBlocks(d: DraftEntry): Block[] {
   const blocks: Block[] = [
     md(`*✅ 出稿完成 · ${j.req_name}*${j.feedback ? `（按意见重出：${trunc(j.feedback, 80)}）` : ""}\n${r.summary ?? ""}`),
   ];
+  if (d.qc_problems?.length && d.status !== "redone")
+    blocks.push(
+      ctx(
+        `⚠️ 质检没过（${isTestId(j.work_item_id) ? "测试数据，不退回补出" : "已自动补出过一次"}）：\n${d.qc_problems.map((p) => `• ${p}`).join("\n")}\n快审时留意这几处，缺的可以点「重出」写明要补什么。`,
+      ),
+    );
   if (pages) blocks.push(md(pages));
   if (r.demo_url) blocks.push(md(`▶ 可操作 demo（按钮能点，示例数据）：<${r.demo_url}|${r.demo_url.replace(/^https?:\/\//, "")}>`));
   if (r.share_url) blocks.push(md(`🔗 分享页（团队内有链接就能看）：<${r.share_url}|${r.share_url.replace(/^https?:\/\//, "")}>`));
@@ -238,6 +252,13 @@ export function draftResultBlocks(d: DraftEntry): Block[] {
   const where = r.canvas_url ? "" : [r.branch && `分支 \`${r.branch}\``, r.worktree && `\`${r.worktree}\``].filter(Boolean).join(" · ");
   const foot = [checks, where].filter(Boolean).join(" · ");
   if (foot) blocks.push(ctx(foot));
+  // 出稿助手的自评只在你点完之后才露出来，免得先看到它的意见影响你的判断（一致率就不准了）
+  const sr = r.self_review;
+  if (sr && (d.status === "approved" || d.status === "redone")) {
+    const mine = d.status === "approved" ? "approve" : "redo";
+    const label = { approve: "快审通过", redo: "重出" };
+    blocks.push(ctx(`🤖 AI 自评：${label[sr.verdict] ?? sr.verdict}${sr.verdict === mine ? "，和你一致" : "，和你不一样"} · ${trunc(sr.reason, 200)}`));
+  }
   if (d.status === "approved") {
     blocks.push(ctx(`✅ 快审通过 · ${d.approved_at ?? ""} · 台账阶段改为「${d.stage ?? "待过稿"}」，已记进周报`));
     return blocks;
@@ -303,6 +324,9 @@ export function tweakModal(d: DraftEntry): Form {
   };
 }
 
+/** 产品答复表单里每条预审 P0 下面的选项：勾了就算这条 P0 是误报 */
+export const NA_ANSWER = "PRD 里已经写了 / 这条不需要定";
+
 export function redoModal(id: string): Form {
   return {
     id: "redo_submit",
@@ -310,7 +334,16 @@ export function redoModal(id: string): Form {
     title: "重出",
     submit: "重出",
     close: "取消",
-    fields: [{ t: "text", id: "fb", label: "这一版哪里不对？一句话就行", multiline: true, placeholder: "例如：详情页改成双栏，左边列表右边详情" }],
+    fields: [
+      { t: "text", id: "fb", label: "这一版哪里不对？一句话就行", multiline: true, placeholder: "例如：详情页改成双栏，左边列表右边详情" },
+      {
+        t: "checks",
+        id: "missed",
+        optional: true,
+        label: "原因",
+        options: [{ text: "这是 PRD 没说清、预审也没问出来的问题", desc: "勾了会记进预审准确度，每周复盘时看要不要改预审规则", value: "missed" }],
+      },
+    ],
   };
 }
 
@@ -390,6 +423,10 @@ export function replyModal(e: ReqEntry): Form {
       fields.push({ t: "text", id: `q${i}_note`, optional: true, label: "补充说明", initial: p?.note });
     } else {
       fields.push({ t: "text", id: `q${i}`, optional: true, label: `${i + 1}. ${q.question}`, multiline: true, initial: p?.note });
+    }
+    // 只给预审提的 P0 加：设计的追问是人问的，不算预审误报
+    if (e.origin === "review") {
+      fields.push({ t: "checks", id: `q${i}_na`, optional: true, label: "或者", options: [{ text: NA_ANSWER, value: "na" }], initial: p?.na ? ["na"] : [] });
     }
   });
   fields.push({ t: "text", id: "other", optional: true, label: "其他说明", multiline: true, initial: e.other });

@@ -1,11 +1,11 @@
 // Meegle 回写：看板上「往后排」确认后，要写进 Meegle 的评论和设计排期放进 meegle-ops/ 队列，
-// 机器人马上在后台起一个 Claude（claude -p，带 Meegle 工具）照着写；每次轮询（30 秒）发现队列没清空会再起。
+// 机器人马上在后台起一个 Claude（claude -p，只给回写用到的 Meegle 工具，白名单见 claude.ts）照着写；每次轮询（30 秒）发现队列没清空会再起。
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { childEnv } from "./runner";
+import { childEnv, writebackArgs } from "./claude";
 import { BASE } from "./store";
 
 const HOME = homedir();
@@ -39,7 +39,7 @@ export function kickMeegle() {
   }
   const log = openSync(LOG, "a");
   console.log(`[meegle] 起 Meegle 回写，队列 ${queued.length} 个`);
-  child = spawn(CLAUDE, ["-p", body, "--permission-mode", "auto", "--add-dir", BASE], {
+  child = spawn(CLAUDE, writebackArgs(body), {
     cwd: BASE,
     stdio: ["ignore", log, log],
     env: childEnv(),

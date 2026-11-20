@@ -8,19 +8,26 @@ import {
   BASE, DESIGN_REPO, DRAFT_ROOT, JOBS, JOBS_DONE, JOBS_RUNNING, OUTBOX, OUTBOX_DONE, REPLIES, RESULTS, RESULTS_DONE,
   flushPatches, isTest, meegleUrl, TRACKER, loadState, logEvent, now, patchShadow, readShadow, saveState, stamp, trunc, writeJsonAtomic,
 } from "./store";
-import { startBoard } from "./board";
+import { reviewNudge, startBoard, suggestAll, suggestFor, type ReviewNudge, type SuggestItem } from "./board";
 import { ledgerUpdate } from "./ledger";
 import { MEEGLE_OPS, MEEGLE_RESULTS, MEEGLE_RESULTS_DONE, kickMeegle } from "./meegle";
+import { addCorrection, recordP0Edits } from "./corrections";
+import { recordDecision, recordPagePick, recordSendPm } from "./decisions";
+import { checkDraft } from "./draft-check";
+import { checkReview } from "./review-check";
 import { kickReview, kickRunner, watchJobs } from "./runner";
+import { kickSync, type SyncResult } from "./sync";
 import type { Answer, DraftEntry, MeegleOp, MeegleOpResult, Question, DraftJob, DraftResult, MsgRef, ReqEntry, Request, Review, ReviewEntry, State } from "./types";
 import {
   answerBlocks, draftModal, draftResultBlocks, draftStatusBlocks, errorBlocks, followupModal, isDeep, legacyDesignerBlocks,
-  normMethod, pageState, pmBlocks, previewModal, redoModal, replyModal, reviewBlocks, sendPmModal, tweakModal,
+  NA_ANSWER, normMethod, pageState, pmBlocks, previewModal, redoModal, replyModal, reviewBlocks, sendPmModal, tweakModal,
 } from "./ui";
 
 const DESIGNER_EMAIL = process.env.DESIGNER_EMAIL ?? "";
 if (!DESIGNER_EMAIL) throw new Error("缺少 DESIGNER_EMAIL：设计师在聊天工具里的邮箱，见 config.example.env");
 const POLL_MS = 30_000;
+/** Meegle 里「UI & UX」角色的 role_key（转交时把这个角色换成接手人），在 Meegle 空间设置里查 */
+const MEEGLE_DESIGNER_ROLE = process.env.MEEGLE_DESIGNER_ROLE ?? "";
 
 
 // 所有改状态的操作串行执行，避免轮询和点击同时写 bot-state.json 互相覆盖
@@ -167,6 +174,20 @@ function lastCanvas(s: State, wid: string): string | undefined {
 // ---- 轮询：预审结果、异常、旧格式请求 ----
 async function ingestReview(s: State, rv: Review) {
   const wid = rv.work_item_id;
+  // 质检：不合格的先退回重审一次（带上原因），不私信；重审后还不合格就照常私信，但把问题写在消息里
+  const problems = checkReview(rv, BASE);
+  const retried = s.review_checks?.[wid];
+  if (problems.length && !retried && !isTest(wid)) {
+    (s.review_checks ??= {})[wid] = { review_id: rv.id, problems, at: new Date().toISOString() };
+    patchShadow(s, wid, { force_review: true, review_feedback: problems });
+    logEvent({ type: "review_check_failed", work_item_id: wid, review_id: rv.id, problems });
+    console.log(`[check] ${wid} 质检没过，退回重审：${problems.join("；")}`);
+    return;
+  }
+  if (retried) {
+    delete s.review_checks![wid];
+    patchShadow(s, wid, { review_feedback: null });
+  }
   const old = s.reviews![wid];
   const e: ReviewEntry = {
     review: rv,
@@ -175,6 +196,7 @@ async function ingestReview(s: State, rv: Review) {
     drafts: old?.drafts ?? [],
     old_msgs: [...(old?.old_msgs ?? []), ...(old?.msg ? [old.msg] : [])],
     pm_req_id: old?.pm_req_id,
+    check_problems: problems.length ? problems : undefined,
   };
   if (rv.pm_request) {
     const prev = reqOf(s, old);
@@ -330,6 +352,29 @@ async function pollDrafts(s: State) {
     }
     d.result = r;
     d.status = r.status === "ok" ? "done" : "failed";
+    // 质检：缺页、缺截图、链接打不开的先退回补一次，不私信；补完还不齐就照常私信，把问题写在消息里
+    const problems = await checkDraft(d.job, r);
+    if (problems.length && !d.job.qc_fix && !isTest(d.job.work_item_id)) {
+      d.status = "redone";
+      d.qc_problems = problems;
+      const canvas = r.canvas_url ?? d.job.canvas_url;
+      const nd = queueJob(
+        s,
+        redoJob(d.job, {
+          qc_fix: problems,
+          attempt: 1,
+          branch: r.branch ?? d.job.branch,
+          worktree: r.worktree ?? d.job.worktree,
+          ...(canvas ? { canvas_url: canvas } : {}),
+        }),
+      );
+      nd.status_msg = d.status_msg;
+      await update(nd.status_msg, `质检没过，AI 正在补 · ${d.job.req_name}`, draftStatusBlocks(nd));
+      logEvent({ type: "draft_check_failed", work_item_id: d.job.work_item_id, job_id: d.job.id, problems });
+      console.log(`[check] 出稿 ${d.job.id} 质检没过，退回补出：${problems.join("；")}`);
+      continue;
+    }
+    if (problems.length) d.qc_problems = problems;
     const ch = await getDm();
     const shots = (r.screenshots ?? []).filter((p) => existsSync(p)).slice(0, 4);
     if (shots.length) {
@@ -442,12 +487,13 @@ async function postponeFromBoard(wid: string, input: PostponeInput): Promise<str
       it.pm_email ?? rv?.review.pm?.email ?? Object.values(s.requests).find((q) => q.req.work_item_id === wid)?.req.pm_email;
     const days = Math.max(0.5, Number(input.days) || 1);
     // 只有真实的 Meegle 需求（数字编号）才写 Meegle；测试数据不写
-    const wantMeegle = TRACKER === "meegle" && /^\d+$/.test(wid) && (input.meegleComment || input.meegleSchedule);
+    const mid = meegleIdOf(wid);
+    const wantMeegle = TRACKER === "meegle" && !!mid && (input.meegleComment || input.meegleSchedule);
     const opId = `${wid}-${stamp()}`;
     if (wantMeegle) {
       const op: MeegleOp = {
         id: opId,
-        work_item_id: wid,
+        work_item_id: mid!,
         req_name: name,
         ...(input.meegleComment && input.comment?.trim() ? { comment: { content: input.comment.trim(), ...(pmEmail ? { mention_email: pmEmail } : {}) } } : {}),
         ...(input.meegleSchedule ? { schedule: { node: "state_1", start: input.start!, end: input.end!, points: days, owner_email: DESIGNER_EMAIL } } : {}),
@@ -479,6 +525,107 @@ async function postponeFromBoard(wid: string, input: PostponeInput): Promise<str
   kickMeegle();
   return msg;
 }
+/** 建议排期：把建议的设计期填进 Meegle「UI/UX 设计」排期（只填排期，不发评论） */
+// ---- 请假：记在看板上，排期算工作日时跳过；不写 Meegle、不发消息 ----
+function leaveDays(s: State): Set<string> {
+  const out = new Set<string>();
+  for (const l of s.leaves ?? [])
+    for (let d = l.start; d <= l.end; d = new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)) out.add(d);
+  return out;
+}
+async function leaveAdd(input: { start?: string; end?: string; note?: string }): Promise<string> {
+  const ymd = /^\d{4}-\d{2}-\d{2}$/;
+  if (!ymd.test(input.start ?? "") || !ymd.test(input.end ?? "") || input.end! < input.start!) throw new Error("开始、结束日期不对");
+  return withState(async (s) => {
+    (s.leaves ??= []).push({ id: `l${Date.now()}`, start: input.start!, end: input.end!, ...(input.note?.trim() ? { note: input.note.trim().slice(0, 40) } : {}), at: new Date().toISOString() });
+    s.leaves.sort((a, b) => a.start.localeCompare(b.start));
+    const md = (x: string) => `${Number(x.slice(5, 7))}.${x.slice(8, 10)}`;
+    return `已登记 ${md(input.start!)}${input.end !== input.start ? `～${md(input.end!)}` : ""} 请假，排期会跳过这几天`;
+  });
+}
+async function leaveDel(id: string): Promise<string> {
+  return withState(async (s) => {
+    const before = s.leaves?.length ?? 0;
+    s.leaves = (s.leaves ?? []).filter((l) => l.id !== id);
+    return before === s.leaves.length ? "没找到这条请假" : "已删掉这条请假";
+  });
+}
+
+/** 需求在 Meegle 上的编号：数字编号就是它；手工加的需求看 state.json 里的 meegle_id */
+function meegleIdOf(wid: string): string | undefined {
+  if (/^\d+$/.test(wid)) return wid;
+  const m = (readShadow()?.items[wid] as Record<string, any> | undefined)?.meegle_id;
+  return typeof m === "string" && /^\d+$/.test(m) ? m : undefined;
+}
+/** 卡片上手动设置排期：记在看板上，勾了就同时填进 Meegle「UI/UX 设计」排期 */
+type SetSchedInput = { start?: string; end?: string; meegle?: boolean; clear?: boolean };
+async function setSchedule(wid: string, input: SetSchedInput): Promise<string> {
+  if (input.clear) {
+    return withState(async (s) => {
+      if (!s.sched_writes?.[wid]) return "这条没有设过排期";
+      delete s.sched_writes[wid];
+      return "已清掉看板上的排期；Meegle 上已经填的排期不会自动清，需要的话自己改";
+    });
+  }
+  const ymd = /^\d{4}-\d{2}-\d{2}$/;
+  if (!ymd.test(input.start ?? "") || !ymd.test(input.end ?? "") || input.end! < input.start!) throw new Error("开始、结束日期不对");
+  // 工作日天数（跳过周末和请假）
+  const off = leaveDays(loadState());
+  let days = 0;
+  for (let d = input.start!; d <= input.end!; d = new Date(Date.parse(`${d}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10)) {
+    const w = new Date(`${d}T00:00:00Z`).getUTCDay();
+    if (w !== 0 && w !== 6 && !off.has(d)) days++;
+  }
+  days = Math.max(days, 0.5);
+  const mid = meegleIdOf(wid);
+  const toMeegle = !!input.meegle && !!mid;
+  const name = await withState(async (s) => {
+    const it = (readShadow()?.items[wid] ?? {}) as Record<string, any>;
+    const name = String(it.name ?? s.reviews![wid]?.review.req_name ?? wid);
+    let opId: string | undefined;
+    if (toMeegle) {
+      opId = `${wid}-sched-${stamp()}`;
+      const op: MeegleOp = {
+        id: opId,
+        work_item_id: mid!,
+        req_name: name,
+        schedule: { node: "state_1", start: input.start!, end: input.end!, points: days, owner_email: DESIGNER_EMAIL },
+        created_at: new Date().toISOString(),
+      };
+      writeJsonAtomic(join(MEEGLE_OPS, `${opId}.json`), op);
+    }
+    (s.sched_writes ??= {})[wid] = {
+      start: input.start!, end: input.end!, days, at: new Date().toISOString(), manual: true,
+      ...(opId ? { op_id: opId } : {}), meegle: toMeegle ? "queued" : "local",
+    };
+    return name;
+  });
+  if (toMeegle) kickMeegle();
+  const md = (x: string) => `${Number(x.slice(5, 7))}.${x.slice(8, 10)}`;
+  return `「${trunc(name, 16)}」排期 ${md(input.start!)}～${md(input.end!)}（${days} 个工作日）已保存${toMeegle ? `，正在填进 Meegle，好了${chat.name}里告诉你` : mid ? "，没写 Meegle" : ""}`;
+}
+
+async function scheduleToMeegle(items: SuggestItem[]): Promise<string> {
+  const ok = items.filter((x) => !!meegleIdOf(x.id) && x.action === "meegle");
+  if (!ok.length) throw new Error("没有可以填的：只填真实需求、赶得上截止的");
+  await withState(async (s) => {
+    for (const x of ok) {
+      const opId = `${x.id}-sched-${stamp()}`;
+      const op: MeegleOp = {
+        id: opId,
+        work_item_id: meegleIdOf(x.id)!,
+        req_name: x.name,
+        schedule: { node: "state_1", start: x.start, end: x.end, points: x.days, owner_email: DESIGNER_EMAIL },
+        created_at: new Date().toISOString(),
+      };
+      writeJsonAtomic(join(MEEGLE_OPS, `${opId}.json`), op);
+      (s.sched_writes ??= {})[x.id] = { start: x.start, end: x.end, days: x.days, at: new Date().toISOString(), op_id: opId, meegle: "queued" };
+    }
+  });
+  kickMeegle();
+  return ok.length === 1 ? `正在把设计期填进 Meegle，好了${chat.name}里告诉你` : `正在把 ${ok.length} 条的设计期填进 Meegle，好了${chat.name}里告诉你`;
+}
+
 async function unpostpone(wid: string): Promise<string> {
   return withState(async (s) => {
     const p = s.postpones?.[wid];
@@ -506,18 +653,122 @@ async function pollMeegle(s: State) {
       continue;
     }
     renameSync(path, join(MEEGLE_RESULTS_DONE, f));
+    const sw = Object.entries(s.sched_writes ?? {}).find(([, w]) => w.op_id === r.id);
+    if (sw) {
+      sw[1].meegle = r.status === "ok" ? "done" : "failed";
+      if (r.status !== "ok") sw[1].meegle_error = r.error ?? String(r.schedule ?? "");
+    }
+    const ho = Object.entries(s.handoffs ?? {}).find(([, h]) => h.op_id === r.id);
+    const pd = Object.values(s.drafts ?? {}).find((d) => d.pass_op_id === r.id);
+    if (ho) {
+      ho[1].meegle = r.status === "ok" ? "done" : "failed";
+      if (r.status !== "ok") ho[1].meegle_error = r.error ?? String(r.handoff ?? r.comment ?? "");
+    }
     const entry = Object.entries(s.postpones ?? {}).find(([, p]) => p.op_id === r.id);
-    const wid = entry?.[0] ?? r.id.replace(/-\d{14}$/, "");
+    const wid = entry?.[0] ?? sw?.[0] ?? ho?.[0] ?? pd?.job.work_item_id ?? r.id.replace(/-(sched-|handoff-|pass-)?\d{14}$/, "");
     if (entry) {
       entry[1].meegle = r.status === "ok" ? "done" : "failed";
       if (r.status !== "ok") entry[1].meegle_error = r.error ?? [r.comment, r.schedule].filter((x) => x && x !== "ok").join("；");
     }
     const url = meegleUrl(wid) ?? "";
-    const parts = [r.comment && `评论${r.comment === "ok" ? "已发" : `没发上（${r.comment}）`}`, r.schedule && `设计排期${r.schedule === "ok" ? "已填" : `没填上（${r.schedule}）`}`].filter(Boolean).join("，");
-    await post(await getDm(), `往后排 · Meegle ${r.status === "ok" ? "已写好" : "没写全"}`, [
-      { t: "md", text: `*往后排 · ${r.status === "ok" ? "Meegle 已写好" : "⚠️ Meegle 没写全"}*\n${parts || r.error || ""}${url ? `\n<${url}|在 Meegle 里看>` : ""}` },
+    const parts = [
+      r.handoff && `UI & UX ${r.handoff === "ok" ? "已换成接手人" : `没换成（${r.handoff}）`}`,
+      r.finish_node && `「UI/UX 设计」节点${r.finish_node === "ok" ? "已完成" : `没完成（${r.finish_node}）`}`,
+      r.comment && `评论${r.comment === "ok" ? "已发" : `没发上（${r.comment}）`}`,
+      r.schedule && `设计排期${r.schedule === "ok" ? "已填" : `没填上（${r.schedule}）`}`,
+    ].filter(Boolean).join("，");
+    await post(await getDm(), `${pd ? "过稿通过" : ho ? "转交" : sw ? "设计排期" : "往后排"} · Meegle ${r.status === "ok" ? "已写好" : "没写全"}`, [
+      { t: "md", text: `*${pd ? `过稿通过 · ${pd.job.req_name}` : ho ? `转给 ${ho[1].to_name}` : sw ? `设计排期 · ${sw[1].start.slice(5)}～${sw[1].end.slice(5)}` : "往后排"} · ${r.status === "ok" ? "Meegle 已写好" : "⚠️ Meegle 没写全"}*\n${parts || r.error || ""}${url ? `\n<${url}|在 Meegle 里看>` : ""}` },
     ]).catch((err) => console.error("[meegle] 私信失败", err));
   }
+}
+
+// ---- 转给其他设计师：私信对方交接信息；Meegle 把 UI & UX 换成对方（确认后才做） ----
+type HandoffInput = { email?: string; text?: string; meegle?: boolean; comment?: boolean };
+async function handoffFromBoard(wid: string, input: HandoffInput): Promise<string> {
+  const email = (input.email ?? "").trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("填一下接手设计师的邮箱");
+  if (email === DESIGNER_EMAIL.toLowerCase()) throw new Error("这是你自己的邮箱");
+  const u = await chat.userByEmail(email).catch(() => undefined);
+  const userId = u?.id;
+  if (!userId) throw new Error(`${chat.name}上找不到 ${email}`);
+  const toName = (u?.name || email.split("@")[0]).replace(/\s*[（(].*$/, "");
+  const mid = meegleIdOf(wid);
+  const text = (input.text ?? "").trim().slice(0, 3000);
+  const res = await withState(async (s) => {
+    const it = (readShadow()?.items[wid] ?? {}) as Record<string, any>;
+    const name = String(it.name ?? s.reviews![wid]?.review.req_name ?? wid);
+    let slack: "sent" | "failed" | "skip" = "skip";
+    if (text) {
+      slack = await chat
+        .sendText(userId, text)
+        .then(() => "sent" as const)
+        .catch((err) => {
+          console.error("[handoff] 私信失败", err?.data ?? err);
+          return "failed" as const;
+        });
+    }
+    const wantMeegle = TRACKER === "meegle" && !!mid && ((input.meegle && !!MEEGLE_DESIGNER_ROLE) || input.comment);
+    const opId = `${wid}-handoff-${stamp()}`;
+    if (wantMeegle) {
+      const op: MeegleOp = {
+        id: opId,
+        work_item_id: mid!,
+        req_name: name,
+        ...(input.meegle && MEEGLE_DESIGNER_ROLE ? { handoff: { role_key: MEEGLE_DESIGNER_ROLE, node: "state_1", from_email: DESIGNER_EMAIL, to_email: email } } : {}),
+        ...(input.comment ? { comment: { content: `【设计交接】这条需求的设计转给 ${toName} 接手，后续设计问题请找 TA。`, mention_email: email } } : {}),
+        created_at: new Date().toISOString(),
+      };
+      writeJsonAtomic(join(MEEGLE_OPS, `${opId}.json`), op);
+    }
+    (s.handoffs ??= {})[wid] = { to_email: email, to_name: toName, at: new Date().toISOString(), ...(wantMeegle ? { op_id: opId } : {}), meegle: wantMeegle ? "queued" : "skip", slack };
+    s.designers = [{ email, name: toName }, ...(s.designers ?? []).filter((d) => d.email !== email)].slice(0, 12);
+    const e = s.reviews![wid];
+    if (e) e.muted = true;
+    patchShadow(s, wid, { handed_off: { to: email, at: new Date().toISOString() } });
+    await ledger(s, wid, { 阶段: "暂停", 下一步: `设计转给 ${toName} 接手` }, e?.msg);
+    logEvent({ type: "handed_off", work_item_id: wid, req_name: name, to: toName });
+    return { slack, wantMeegle, name };
+  });
+  if (res.wantMeegle) kickMeegle();
+  return [
+    `「${trunc(res.name, 16)}」已转给 ${toName}`,
+    res.slack === "sent" ? "已私信交接信息" : res.slack === "failed" ? "私信没发出去，自己跟 TA 说一声" : "",
+    res.wantMeegle ? `Meegle 正在改，好了${chat.name}里告诉你` : mid ? "这次没改 Meegle" : "",
+  ].filter(Boolean).join("，");
+}
+async function unhandoff(wid: string): Promise<string> {
+  return withState(async (s) => {
+    const h = s.handoffs?.[wid];
+    if (!h) return "这条没有转出";
+    delete s.handoffs![wid];
+    const e = s.reviews![wid];
+    if (e) e.muted = false;
+    patchShadow(s, wid, { handed_off: null });
+    await ledger(s, wid, { 阶段: "可出稿", 下一步: "转回设计师处理" }, e?.msg);
+    return `已收回到你的看板${h.meegle === "done" ? "；Meegle 上的 UI & UX 角色没有改回来，需要的话自己改" : ""}`;
+  });
+}
+
+// ---- 下个迭代排期提醒：工作日 9～21 点私信，同样的原因只发一次 ----
+const nudgeSig = (n: ReviewNudge) => JSON.stringify(n.reasons.map((r) => [r.key, r.text, r.names]));
+async function maybeNudgeReview() {
+  const now = new Date(Date.now() + 8 * 3600_000);
+  const h = now.getUTCHours();
+  const w = now.getUTCDay();
+  if (w === 0 || w === 6 || h < 9 || h >= 21) return;
+  const n = reviewNudge();
+  if (!n?.reasons.length) return;
+  const sig = nudgeSig(n);
+  const md = (x: string) => `${Number(x.slice(5, 7))}.${x.slice(8, 10)}`;
+  await withState(async (s) => {
+    if (s.review_pings?.[n.iteration] === sig) return;
+    const lines = n.reasons.map((r) => `• ${r.text}${r.names.length ? `：${r.names.join("、")}` : ""}`).join("\n");
+    await post(await getDm(), `${md(n.iteration)} 迭代该看排期了`, [
+      { t: "md", text: `*▲ ${md(n.iteration)} 迭代该看排期了*（${md(n.start)} 开工，建议 ${md(n.reviewBy)} 前排好）\n${lines}\n<http://localhost:4317/#schedule|在本机看板打开迭代排期>，看完在看板顶栏点「看过了」` },
+    ]);
+    (s.review_pings ??= {})[n.iteration] = sig;
+  });
 }
 
 async function poll() {
@@ -526,7 +777,9 @@ async function poll() {
     await pollOutbox(s);
     await pollDrafts(s);
     await pollMeegle(s);
+    await pollReviewDone(s);
   });
+  await maybeNudgeReview().catch((err) => console.error("[review-nudge]", err));
   kickMeegle();
   kickRunner("定时检查");
 }
@@ -563,7 +816,21 @@ chat.onSubmit("draft_submit", {
     const compare = new Set(list(sub.values, "compare").map(Number));
     const note = str(sub.values, "note");
     await withState(async (s) => {
-      if (s.reviews![meta.wid]) await announceJob(s, queueDraft(s, meta.wid, picked, compare, note));
+      const e = s.reviews![meta.wid];
+      if (!e) return;
+      // 预审判「不介入」、你却勾了要出的页：分流可能判轻了
+      for (const i of picked) {
+        const p = e.review.pages[i];
+        if (p?.cell.includes("不介入"))
+          addCorrection(s, { work_item_id: meta.wid, req_name: e.review.req_name, review_id: e.review.id, kind: "page_upgraded", short: p.name, before: p.cell });
+      }
+      // 影子决策：表单默认勾的（和 draftModal 同一套规则）vs 你实际勾的
+      const answered = new Set(answersOf(s, meta.wid).keys());
+      const ok = e.review.pages.map((p, i) => ({ p, i })).filter((x) => pageState(x.p, answered) === "ok");
+      const unlocked = ok.filter((x) => x.p.blocked_by?.length);
+      const suggested = (meta.req && unlocked.length ? unlocked : ok.filter((x) => !x.p.cell.includes("不介入"))).map((x) => x.i);
+      recordPagePick(s, { work_item_id: meta.wid, req_name: e.review.req_name }, suggested, picked, e.review.pages.map((p) => p.name));
+      await announceJob(s, queueDraft(s, meta.wid, picked, compare, note));
     });
   },
 });
@@ -668,15 +935,35 @@ async function cancelDraft(id: string): Promise<string> {
     return "已取消出稿";
   });
 }
+/** 影子决策：出稿助手自评的「通过 / 重出」vs 你在快审时点的 */
+function noteDraftVerdict(s: State, d: DraftEntry, human: "approve" | "redo") {
+  const sr = d.result?.self_review;
+  if (!sr) return;
+  const label = { approve: "快审通过", redo: "重出" };
+  recordDecision(s, {
+    kind: "draft_review",
+    work_item_id: d.job.work_item_id,
+    req_name: d.job.req_name,
+    ref: d.job.id,
+    agent: label[sr.verdict] ?? sr.verdict,
+    human: label[human],
+    agree: sr.verdict === human,
+    reason: sr.reason,
+  });
+}
 async function redoDraft(id: string, fb: string): Promise<string> {
   return withState(async (s) => {
     const old = s.drafts![id];
-    if (!old || old.status !== "done") return "这份稿子已经处理过了";
+    const inReview = old?.status === "approved" && old.stage !== "已完成";
+    if (!old || (old.status !== "done" && !inReview)) return "这份稿子已经处理过了";
+    if (old.status === "done") noteDraftVerdict(s, old, "redo");
     old.status = "redone";
     await update(old.result_msg, old.job.req_name, draftResultBlocks(old));
+    if (inReview) logEvent({ type: "review_changes", work_item_id: old.job.work_item_id, req_name: old.job.req_name, job_id: id, feedback: fb });
     const canvas = old.result?.canvas_url ?? old.job.canvas_url;
     const job = redoJob(old.job, {
       feedback: fb,
+      qc_fix: undefined,
       attempt: 1,
       branch: old.result?.branch ?? old.job.branch,
       worktree: old.result?.worktree ?? old.job.worktree,
@@ -706,6 +993,7 @@ async function approve(id: string, stage: "待过稿" | "已完成"): Promise<st
   return withState(async (s) => {
     const d = s.drafts![id];
     if (!d || d.status !== "done") return "这份稿子已经处理过了";
+    noteDraftVerdict(s, d, "approve");
     d.status = "approved";
     d.stage = stage;
     d.approved_at = now();
@@ -723,6 +1011,129 @@ async function approve(id: string, stage: "待过稿" | "已完成"): Promise<st
     return stage === "已完成" ? "快审通过，已标记完成" : "快审通过，台账改为待过稿";
   });
 }
+// ---- 待过稿 → 已完成：看板「过稿通过」，或 Meegle「UI/UX 设计」节点走完自动转 ----
+async function passInner(s: State, id: string, by: "board" | "meegle", finishMeegle = false): Promise<string> {
+  const d = s.drafts![id];
+  if (!d || d.status !== "approved" || d.stage === "已完成") return "这份稿子已经过完稿了";
+  const wid = d.job.work_item_id;
+  d.stage = "已完成";
+  d.passed_at = now();
+  d.passed_by = by;
+  await update(d.result_msg, `过稿通过 · ${d.job.req_name}`, draftResultBlocks(d));
+  const where = whereText(d);
+  await ledger(s, wid, { 阶段: "已完成", 下一步: by === "meegle" ? `Meegle「UI/UX 设计」已完成，过稿结束（${where}）` : `过稿通过，已完成（${where}）` }, d.result_msg);
+  logEvent({ type: "review_passed", work_item_id: wid, req_name: d.job.req_name, by, job_id: id });
+  patchShadow(s, wid, { await_design_done: null });
+  const mid = meegleIdOf(wid);
+  if (finishMeegle && mid) {
+    const opId = `${wid}-pass-${stamp()}`;
+    const op: MeegleOp = { id: opId, work_item_id: mid, req_name: d.job.req_name, finish_node: { node: "state_1" }, created_at: new Date().toISOString() };
+    writeJsonAtomic(join(MEEGLE_OPS, `${opId}.json`), op);
+    d.pass_op_id = opId;
+    setTimeout(() => kickMeegle(), 500);
+    return `过稿通过，已标记完成；Meegle 节点开始完成，好了${chat.name}里告诉你`;
+  }
+  return "过稿通过，已标记完成";
+}
+async function passReview(id: string, input: { meegle?: boolean }): Promise<string> {
+  return withState((s) => passInner(s, id, "board", !!input.meegle));
+}
+/** 待过稿的需求让定时任务盯 Meegle 节点；节点走完就自动转已完成 */
+async function pollReviewDone(s: State) {
+  const shadow = readShadow();
+  if (!shadow) return;
+  for (const [id, d] of Object.entries(s.drafts ?? {})) {
+    if (d.status !== "approved" || d.stage === "已完成" || isTest(d.job.work_item_id)) continue;
+    const wid = d.job.work_item_id;
+    const it = (shadow.items[wid] ?? {}) as Record<string, any>;
+    if (it.design_node_done_at) {
+      const msg = await passInner(s, id, "meegle");
+      patchShadow(s, wid, { design_node_done_at: null });
+      await post(await getDm(), `过稿结束 · ${d.job.req_name}`, [
+        { t: "md", text: `*${d.job.req_name} · 已完成*\nMeegle 上「UI/UX 设计」节点已经走完，看板和台账自动改成已完成。（${msg}）` },
+      ]).catch((err) => console.error("[review-done] 私信失败", err));
+    } else if (!it.await_design_done && meegleIdOf(wid)) {
+      patchShadow(s, wid, { await_design_done: true });
+    }
+  }
+}
+/** 看板顶栏「刷新」：先马上轮询一次（出稿、答复、Meegle 回写结果），再在后台只读拉一遍 Meegle */
+async function refreshAll(): Promise<string> {
+  await poll().catch((err) => console.error("[refresh] 轮询失败", err));
+  const shadow = readShadow();
+  const items = Object.entries(shadow?.items ?? {})
+    .map(([wid, v]) => {
+      const it = v as Record<string, any>;
+      const mid = /^\d+$/.test(wid) ? wid : /^\d+$/.test(String(it.meegle_id ?? "")) ? String(it.meegle_id) : "";
+      return { wid, mid, it };
+    })
+    .filter(({ wid, mid, it }) => mid && !isTest(wid) && !it.handed_off && !it.no_design)
+    .map(({ wid, mid, it }) => ({ wid, mid, watch_done: !!it.await_design_done }));
+  return kickSync(items, applySync);
+}
+async function applySync(r: SyncResult) {
+  await withState(async (s) => {
+    const shadow = readShadow();
+    const at = r.finished_at ?? new Date().toISOString();
+    for (const [wid, x] of Object.entries(r.items ?? {})) {
+      const it = (shadow?.items[wid] ?? {}) as Record<string, any>;
+      const patch: Record<string, unknown> = {};
+      if (Array.isArray(x.meegle_nodes)) Object.assign(patch, { meegle_nodes: x.meegle_nodes, meegle_nodes_at: at });
+      if ("iteration" in x || "my" in x) {
+        const old = (it.schedule ?? { dev_start: null, deadlines: [] }) as Record<string, any>;
+        // 开工日和迭代对不上（迭代改过）：开工日 = 迭代发布日前 20 天（上个迭代发布后一天），设计截止日跟着平移同样天数（三周一迭代，星期几不变）
+        const moved: Record<string, unknown> = {};
+        const day = (d: string, n: number) => new Date(Date.parse(`${d}T00:00:00Z`) + n * 86400_000).toISOString().slice(0, 10);
+        const start = x.iteration ? day(x.iteration, -20) : undefined;
+        if (start && start !== old.dev_start) {
+          moved.dev_start = start;
+          if (old.dev_start && Array.isArray(old.deadlines)) {
+            const delta = Math.round((Date.parse(start) - Date.parse(old.dev_start)) / 86400_000);
+            moved.deadlines = old.deadlines.map((d: { date?: string | null }) => (d.date ? { ...d, date: day(d.date, delta) } : d));
+          }
+        }
+        patch.schedule = {
+          ...old,
+          ...moved,
+          ...("iteration" in x ? { iteration: x.iteration ?? null } : {}),
+          ...(Array.isArray(x.iterations) ? { iterations: x.iterations } : {}),
+          ...("my" in x ? { my: x.my ?? null } : {}),
+        };
+      }
+      if (x.design_done && it.await_design_done) patch.design_node_done_at = at;
+      if (Object.keys(patch).length) patchShadow(s, wid, patch);
+    }
+    await pollReviewDone(s);
+  });
+}
+
+/** 「发给产品研发看」：把分享页私信给产品、研发，约过稿 */
+async function shareForReview(id: string, input: { emails?: string[]; text?: string }): Promise<string> {
+  const text = (input.text ?? "").trim().slice(0, 3000);
+  if (!text) throw new Error("消息不能为空");
+  const emails = [...new Set((input.emails ?? []).map((e) => e.trim().toLowerCase()).filter((e) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)))];
+  if (!emails.length) throw new Error("至少选一个人");
+  if (emails.length > 10) throw new Error("一次最多发 10 个人");
+  const sent: string[] = [];
+  const failed: string[] = [];
+  for (const email of emails) {
+    const u = await chat.userByEmail(email).catch(() => undefined);
+    const uid = u?.id;
+    const name = (u?.name || email.split("@")[0]).replace(/\s*[（(].*$/, "");
+    if (!uid) { failed.push(email); continue; }
+    const ok = await chat.sendText(uid, text.replace(/^Hi，/, `Hi ${name}，`)).then(() => true).catch(() => false);
+    (ok ? sent : failed).push(ok ? name : email);
+  }
+  await withState(async (s) => {
+    const d = s.drafts![id];
+    if (!d) return;
+    (d.review_shares ??= []).push({ at: new Date().toISOString(), to: sent });
+    if (sent.length) logEvent({ type: "review_shared", work_item_id: d.job.work_item_id, req_name: d.job.req_name, to: sent, job_id: id });
+  });
+  if (!sent.length) throw new Error(`都没发出去：${failed.join("、")}`);
+  return `已私信 ${sent.join("、")}${failed.length ? `；没发出去：${failed.join("、")}` : ""}`;
+}
+
 chat.onAction("draft_approve", async (action) => {
   await approve(action.value ?? "", "待过稿");
 });
@@ -745,9 +1156,18 @@ chat.onAction("draft_redo", async (action) => {
 chat.onSubmit("redo_submit", {
   validate: (sub) => (str(sub.values, "fb") ? undefined : { fb: "写一句哪里不对" }),
   run: async (sub) => {
-    await redoDraft(sub.meta, str(sub.values, "fb") ?? "");
+    const fb = str(sub.values, "fb") ?? "";
+    if (list(sub.values, "missed").length) await noteMissed(sub.meta, fb);
+    await redoDraft(sub.meta, fb);
   },
 });
+/** 重出时你勾了「这是 PRD 或预审漏掉的问题」 */
+async function noteMissed(draftId: string, fb: string) {
+  await withState(async (s) => {
+    const d = s.drafts![draftId];
+    if (d) addCorrection(s, { work_item_id: d.job.work_item_id, req_name: d.job.req_name, review_id: d.job.review_id, kind: "missed", after: fb });
+  });
+}
 chat.onAction("draft_preview", async (action) => {
   const d = loadState().drafts![action.value ?? ""];
   if (d?.result) await chat.openForm(action, previewModal(d));
@@ -782,12 +1202,21 @@ chat.onSubmit("send_pm_submit", {
     await withState(async (s) => {
       const e = s.requests[sub.meta];
       if (!e || e.status !== "awaiting_designer") return;
+      noteP0Edits(s, e, questions);
       e.req.questions = questions;
       e.req.title = e.req.title.replace(/有 \d+ 处/, `有 ${questions.length} 处`);
       await sendToPm(s, e);
     });
   },
 });
+/** 预审提的 P0，你在发给产品前删了、改写了的，记成纠正（追问、旧格式请求不算） */
+function noteP0Edits(s: State, e: ReqEntry, questions: Question[]) {
+  if (e.origin !== "review") return;
+  e.proposed = e.req.questions.length;
+  const wid = e.req.work_item_id;
+  recordP0Edits(s, { work_item_id: wid, req_name: e.req.req_name, review_id: s.reviews![wid]?.review.id }, e.req.questions, questions);
+  recordSendPm(s, { work_item_id: wid, req_name: e.req.req_name }, e.req.questions, questions);
+}
 async function decline(id: string) {
   await withState(async (s) => {
     const e = s.requests[id];
@@ -830,6 +1259,7 @@ async function reviewCommand(cmd: string, wid: string): Promise<string> {
       patchShadow(s, wid, { no_design: on ? true : null });
       if (e) await refreshReview(s, wid);
       if (on) {
+        if (e) addCorrection(s, { work_item_id: wid, req_name: e.review.req_name, review_id: e.review.id, kind: "no_design", before: e.review.pages_summary });
         await ledger(s, wid, { 阶段: "暂停", 下一步: "设计标记：不需要设计" }, where);
         logEvent({ type: "no_design", work_item_id: wid, req_name: e?.review.req_name ?? item?.name });
         return "已标记不需要设计，台账改为暂停";
@@ -937,6 +1367,36 @@ async function resendPreview(wid: string): Promise<{ to: string; text: string }>
   });
   return { to: name, text: blocks.join("\n\n") };
 }
+// ---- 看板上直接「发给产品」：预审准备好的问题先预览可改，确认后才发（和 Slack 弹框同一条路）----
+/** 这条需求等你确认的那组问题 */
+function pendingRequest(s: State, wid: string): ReqEntry | undefined {
+  const viaReview = reqOf(s, s.reviews![wid]);
+  if (viaReview?.status === "awaiting_designer") return viaReview;
+  return Object.values(s.requests).find((q) => q.req.work_item_id === wid && q.status === "awaiting_designer");
+}
+async function sendPmPreview(wid: string): Promise<{ to: string; text: string }> {
+  const e = pendingRequest(loadState(), wid);
+  if (!e) throw new Error("这条没有等你确认的问题了");
+  const text = e.req.questions
+    .map((q) => [`【${q.short}】`, q.question, ...(q.options ?? []).map((o) => `- ${o}`)].join("\n"))
+    .join("\n\n");
+  return { to: e.req.pm_name, text };
+}
+async function sendPmFromBoard(wid: string, text: string): Promise<string> {
+  const questions = parseQuestions(text);
+  if (!questions.length) throw new Error("至少留一个问题；一个都不想问就在 ⋯ 里选「这次不发给产品」");
+  return withState(async (s) => {
+    const e = pendingRequest(s, wid);
+    if (!e) throw new Error("这条没有等你确认的问题了");
+    noteP0Edits(s, e, questions);
+    e.req.questions = questions;
+    e.req.title = e.req.title.replace(/有 \d+ 处/, `有 ${questions.length} 处`);
+    await sendToPm(s, e);
+    if (e.status !== "sent_to_pm") throw new Error(`没发出去，${chat.name}私信里有报错，可以点「重试」`);
+    return `已发给 ${e.req.pm_name}，产品点「逐条回复」就能答`;
+  });
+}
+
 function parseQuestions(text: string): Question[] {
   return text
     .split(/\n\s*\n/)
@@ -996,10 +1456,16 @@ chat.onSubmit("reply_submit", { run: async (sub) => {
     if (!e) return;
     const v = sub.values;
     const answers: Answer[] = e.req.questions.map((q, i) => {
-      const choice = q.options?.length ? str(v, `q${i}`) : undefined;
+      const na = list(v, `q${i}_na`).length > 0;
+      const choice = (q.options?.length ? str(v, `q${i}`) : undefined) ?? (na ? NA_ANSWER : undefined);
       const note = q.options?.length ? str(v, `q${i}_note`) : str(v, `q${i}`);
-      return { short: q.short, question: q.question, ...(choice ? { choice } : {}), ...(note ? { note } : {}) };
+      return { short: q.short, question: q.question, ...(choice ? { choice } : {}), ...(note ? { note } : {}), ...(na ? { na } : {}) };
     });
+    // 产品说这条 PRD 已经写了 / 不需要定：预审误报。改答复时不重复记
+    if (e.origin === "review")
+      for (const a of answers)
+        if (a.na && !(e.answers ?? []).some((x) => x.short === a.short && x.na))
+          addCorrection(s, { work_item_id: e.req.work_item_id, req_name: e.req.req_name, review_id: s.reviews![e.req.work_item_id]?.review.id, kind: "p0_not_needed", short: a.short, before: a.question, after: a.note });
     const other = str(v, "other");
     e.answers = answers;
     e.other = other ?? undefined;
@@ -1091,9 +1557,31 @@ chat.onAction("retry", async (action) => {
   });
 });
 
+/** 转交时按姓名 / 邮箱搜同事：聊天平台的成员列表缓存 6 小时 */
+type Person = { name: string; email: string; title: string };
+let peopleCache: { at: number; list: Person[] } | undefined;
+async function people(): Promise<Person[]> {
+  if (peopleCache && Date.now() - peopleCache.at < 6 * 3600_000) return peopleCache.list;
+  const list: Person[] = await chat.listPeople();
+  peopleCache = { at: Date.now(), list };
+  return list;
+}
+async function searchPeople(q: string): Promise<Person[]> {
+  const k = q.trim().toLowerCase();
+  if (!k) return [];
+  const me = DESIGNER_EMAIL.toLowerCase();
+  const hit = (await people()).filter((p) => p.email.toLowerCase() !== me && [p.name, p.email.split("@")[0], p.title].some((x) => x.toLowerCase().includes(k)));
+  const used = new Set((loadState().designers ?? []).map((d) => d.email.toLowerCase()));
+  const score = (p: Person) =>
+    (used.has(p.email.toLowerCase()) ? 0 : 8) + (/\bux\b|\bui\b|体验|交互|视觉/i.test(p.title) ? 0 : /设计|design/i.test(p.title) ? 1 : 3) + (p.name.toLowerCase().startsWith(k) || p.email.toLowerCase().startsWith(k) ? 0 : 1);
+  return hit.sort((a, b) => score(a) - score(b)).slice(0, 8);
+}
+
 await chat.start();
 watchJobs();
+people().catch(() => {}); // 先把同事列表拉好，转交弹框里搜得快
 startBoard({
+  searchPeople,
   permalink,
   draftPlan: async (wid) => {
     const s = loadState();
@@ -1109,6 +1597,7 @@ startBoard({
     };
   },
   resendPreview,
+  sendPmPreview,
   nudgePreview: async (wid) => {
     const t = await nudgeTarget(loadState(), wid);
     return { to: t.pmName, text: t.text };
@@ -1123,14 +1612,46 @@ startBoard({
         return approve(arg, "待过稿");
       case "approve_done":
         return approve(arg, "已完成");
+      case "refresh":
+        return refreshAll();
+      case "pass_review":
+        return passReview(arg, JSON.parse(text || "{}"));
+      case "share_review":
+        return shareForReview(arg, JSON.parse(text || "{}"));
       case "redo":
         return redoDraft(arg, need("写一句意见再重出"));
+      case "redo_missed": {
+        const fb = need("写一句意见再重出");
+        await noteMissed(arg, fb);
+        return redoDraft(arg, fb);
+      }
+      case "correction_exam":
+      case "correction_dismiss":
+      case "correction_reopen":
+        return withState(async (s) => {
+          const c = s.corrections?.find((x) => x.id === arg);
+          if (!c) throw new Error("找不到这条纠正记录");
+          c.status = act === "correction_exam" ? "exam" : act === "correction_dismiss" ? "dismissed" : "new";
+          return act === "correction_exam"
+            ? "已选进考题：下次复盘时在 Claude 里说「把选中的错题做成考题」"
+            : act === "correction_dismiss"
+              ? "已标为不算预审的错"
+              : "已放回待复盘";
+        });
       case "retry":
         return retryDraft(arg);
       case "cancel":
         return cancelDraft(arg);
       case "nudge":
         return nudge(arg, need("消息不能为空"));
+      case "sendpm":
+        return sendPmFromBoard(arg, need("至少留一个问题"));
+      case "decline_pm": {
+        const e = pendingRequest(loadState(), arg);
+        if (!e) throw new Error("这条没有等你确认的问题了");
+        await decline(e.req.id);
+        return "这次不发给产品了";
+      }
       case "resend":
         return resendToPm(arg, need("至少留一个问题"));
       case "postpone": {
@@ -1142,6 +1663,62 @@ startBoard({
         }
         return postponeFromBoard(arg, input);
       }
+      case "handoff": {
+        let input: HandoffInput;
+        try {
+          input = JSON.parse(text ?? "{}");
+        } catch {
+          throw new Error("内容不对");
+        }
+        return handoffFromBoard(arg, input);
+      }
+      case "unhandoff":
+        return unhandoff(arg);
+      case "sched_review_ack": {
+        const n = reviewNudge();
+        if (!n || n.iteration !== arg) throw new Error("这个迭代现在不用看排期了，刷新一下");
+        await withState(async (s) => {
+          (s.sched_reviews ??= {})[arg] = { at: new Date().toISOString(), ids: n.itemIds };
+        });
+        // 存下「看过了」之后再算：剩下的原因（比如还没解决的冲突）不再重复私信，出现新情况才再发
+        const after = reviewNudge();
+        await withState(async (s) => {
+          (s.review_pings ??= {})[arg] = after ? nudgeSig(after) : "";
+        });
+        return `已记下 ${Number(arg.slice(5, 7))}.${arg.slice(8, 10)} 迭代的排期看过了，之后有新情况再提醒`;
+      }
+      case "leave_add": {
+        let input: { start?: string; end?: string; note?: string };
+        try {
+          input = JSON.parse(text ?? "{}");
+        } catch {
+          throw new Error("内容不对");
+        }
+        return leaveAdd(input);
+      }
+      case "leave_del":
+        return leaveDel(arg);
+      case "set_schedule": {
+        let input: SetSchedInput;
+        try {
+          input = JSON.parse(text ?? "{}");
+        } catch {
+          throw new Error("内容不对");
+        }
+        return setSchedule(arg, input);
+      }
+      case "meegle_schedule": {
+        const x = suggestFor(arg);
+        if (!x) throw new Error("找不到这条的建议排期，刷新一下再试");
+        return scheduleToMeegle([x]);
+      }
+      case "meegle_schedule_all":
+        return scheduleToMeegle(
+          suggestAll().filter((x) => {
+            const w = loadState().sched_writes?.[x.id];
+            return !(w && w.meegle !== "failed" && w.start === x.start && w.end === x.end);
+          }),
+        );
       case "unpostpone":
         return unpostpone(arg);
       case "link": {

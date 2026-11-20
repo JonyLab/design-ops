@@ -9,6 +9,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, openSync, readdirSync, readFileSync, statSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { broadArgs, childEnv } from "./claude";
 import { BASE, DESIGN_REPO, DRAFT_ROOT, JOBS, JOBS_RUNNING } from "./store";
 
 const HOME = homedir();
@@ -20,12 +21,6 @@ const DESIGN_OPS_DIR = process.env.DESIGN_OPS_DIR ?? join(PROJECTS, "design-ops"
 const LOG = join(HOME, "Library/Logs/prd-review-runner.log");
 const MAX = Number(process.env.DRAFT_PARALLEL ?? 3);
 const SPAWN = process.env.DRAFT_SPAWN === "1";
-/** 给子进程的环境：去掉聊天平台的 token 和密钥，出稿 / 预审的 Claude 用不到，也不该看到 */
-export function childEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const k of Object.keys(env)) if (/^(SLACK|FEISHU)_|TOKEN|SECRET/i.test(k)) delete env[k];
-  return env;
-}
 
 /** 本机器人起的、还在跑的出稿：任务 id → 需求编号 */
 const children = new Map<string, string>();
@@ -111,7 +106,7 @@ function start(j: JobHead, why: string) {
   starting.set(j.id, Date.now());
   const child: ChildProcess = spawn(
     CLAUDE,
-    ["-p", prompt, "--permission-mode", "auto", "--add-dir", PROJECTS, "--add-dir", BASE],
+    broadArgs(prompt, [PROJECTS, BASE]),
     { cwd: DESIGN_OPS_DIR, stdio: ["ignore", log, log], env: childEnv(), detached: true },
   );
   child.unref();
@@ -169,7 +164,7 @@ function startReview() {
   console.log(`[review] 单条预审 ${wid}`);
   reviewChild = spawn(
     CLAUDE,
-    ["-p", prompt, "--permission-mode", "auto", "--add-dir", PROJECTS, "--add-dir", BASE],
+    broadArgs(prompt, [PROJECTS, BASE]),
     { cwd: DESIGN_REPO, stdio: ["ignore", log, log], env: childEnv(), detached: true },
   );
   reviewChild.unref();

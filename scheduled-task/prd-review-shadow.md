@@ -47,11 +47,13 @@ description: 工作日每 30 分钟巡检 Design Sync 需求，PRD 有变化就�
 另外，状态文件里带 "force_review": true 的条目（设计师在机器人或看板上点了「重新预审」「一键出稿」），**即使已经不在 Design Sync、不在上面的结果里，也加进候选**，照常走第 2、3 步。这是设计师手动要求的，不要因为节点变了就跳过；这类条目没有 Meegle 信息时，用状态里的 name、prd_url 继续。
 - 顺手记下 Meegle 当前节点（看板要显示）：对查询结果里每条需求，在状态文件里找到对应条目（work_item_id 相同，或条目的 meegle_id 相同），把它的 Ongoing node 写成 `"meegle_nodes": [{"name": 节点名, "since": 开始时间 ISO}]`、`"meegle_nodes_at": 本次时间`；状态里没有的需求不新建条目。写之前重新读取状态文件，只改这两个字段。
 **手动加入、已关联 Meegle 的需求**（状态里 "manual_source": true 且有 "meegle_id"）：不论停在哪个节点，每次运行都用 get_workitem_brief（fields 传 ["planning_sprint"]）读它的「Planned iteration」和当前节点里「UI/UX 设计」的预估起止，更新状态里这条的 schedule：iteration 取最早的那个迭代（YYYY-MM-DD），iterations 列出全部，my 取 UI/UX 设计节点的 {start, end}（按北京时间取日期），dev_start、deadlines 能从报告算就算，算不出保留原值或 null。只在值有变化时写。这类需求不在 Design Sync 也照样同步，不因此触发重审。
+**待过稿的需求盯「UI/UX 设计」节点**：状态里带 "await_design_done": true 的条目（快审通过、等三方过稿；看板加的标记），每次运行都用 get_node_detail 读它的 state_1（「UI/UX 设计」）节点（Meegle 编号用 work_item_id，手动加入的用 meegle_id）。节点状态已经是完成时，写 `"design_node_done_at": 本次时间`（重新读取状态文件，只改这一个字段），机器人会把看板和台账转成已完成并私信设计师；没完成就什么都不写。只读，不流转节点、不改任何 Meegle 字段，也不因此触发重审。
 没有候选：直接结束，不发消息。
 
 ## 第 2 步：判断是否需要预审
 对每条候选：
 0. 状态里这条有 "no_design": true（设计师在机器人里点了「标记不需要设计」）且没有 force_review：跳过，台账也不动。
+0.1 状态里这条有 "handed_off"（设计师在看板上把它转给了别的设计师）且没有 force_review：跳过，台账也不动。
 1. 按 prd-review skill 第 0 步，从 Meegle 读「PRD Delivery」节点的「需求文档地址」字段，得到 PRD 链接。没有 PRD 链接的跳过。
 2. 存 PRD 原文快照并拿 revision_id：`python3 ~/Projects/design-ops/scripts/prd_text.py snapshot <work_item_id> <PRD 链接>`，输出 {revision_id, path, previous}（previous 是上一份快照，没有为 null）。脚本失败时改用 lark-cli 读 PRD 拿 revision_id，这条不做第 5 小步的改动判断。
 3. **强制重审**：状态文件顶层 "force_all" 为 true，或这条的 "force_review" 为 true 时，不管 revision 变没变，一律进入第 3 步。这是设计师手动要求重审，不要跳过。
@@ -73,6 +75,7 @@ description: 工作日每 30 分钟巡检 Design Sync 需求，PRD 有变化就�
 用 Skill 工具加载 prd-review，按「设计预审」模式，以这条需求的 Meegle 链接为输入完整执行。输出按 skill 的 output-template。
 - 把完整报告写到 reports/<work_item_id>-<YYYYMMDD-HHmm>.md。
 - **每次都独立预审**：先读 prd-review 的 references/checklist.md（尤其文末「分档标准」，含「研发待定」档）和 references/output-template.md，按当前标准从头检查、分档。不要打开、参照或沿用上一版报告的结论和 P0 标题，PRD 没变也一样，因为分档标准本身可能已经更新。
+- **质检退回**：状态里这条有 "review_feedback"（字符串数组，机器人质检上一份结果时发现的问题，例如「预审明细少了 L3」「U2 判了 ❌ 但没写搜过哪些词」「报告列了 3 条 P0，结果里是 2 条」）时，这次照常从头预审，写完报告和结果后逐条对照这些问题自查改正，再交结果。不要删 review_feedback，机器人收到新结果后自己清掉。开子任务时把这些问题原样写进给它的说明。
 - 写完本次报告后，才打开状态文件里记录的上一版报告做对比，在报告开头加「与上一版相比」一段（哪些 P0 降档或升档、新增了哪些研发待定）。
 - 记下产品经理角色成员的姓名和邮箱（Meegle 角色信息或 search_user_info 里取；取不到邮箱时用聊天平台的通讯录按姓名查（飞书：lark-cli 的通讯录命令；Slack：Slack MCP 的 slack_search_users），仍查不到就记为空）。
 - 记下 skill 第 2.5 步判断的 PRD 类型（操作型 / 混合型 / 技术方案型），写进状态的 prd_type。技术方案型的 P0 只有一条「先补一页操作层说明」，第 4、5 步按下面的技术方案型写法处理。

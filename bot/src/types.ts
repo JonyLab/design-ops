@@ -14,7 +14,48 @@ export type Request = {
   questions: Question[];
 };
 
-export type Answer = { short: string; question: string; choice?: string; note?: string };
+export type Answer = {
+  short: string;
+  question: string;
+  choice?: string;
+  note?: string;
+  /** 产品勾了「PRD 里已经写了 / 这条不需要定」：这条 P0 是误报 */
+  na?: boolean;
+};
+
+export type CorrectionKind = "p0_removed" | "p0_rewritten" | "p0_not_needed" | "page_upgraded" | "no_design" | "missed";
+/** 对预审结论的一次纠正（你或产品做的），用来算准确度、每周复盘 */
+export type Correction = {
+  id: string;
+  at: string;
+  work_item_id: string;
+  req_name: string;
+  review_id?: string;
+  kind: CorrectionKind;
+  /** P0 短标题或页面名 */
+  short?: string;
+  /** 预审原来的说法 */
+  before?: string;
+  /** 纠正后的说法、重出意见、产品的补充 */
+  after?: string;
+  /** new 待复盘；exam 已选进考题；dismissed 看过了，不算预审的错 */
+  status: "new" | "exam" | "dismissed";
+};
+export type DecisionKind = "draft_review" | "page_pick" | "send_pm";
+/** 影子决策：agent 的建议 vs 你的实际决定（decisions.ts） */
+export type Decision = {
+  at: string;
+  kind: DecisionKind;
+  work_item_id: string;
+  req_name: string;
+  /** 对应的出稿任务或请求 id */
+  ref?: string;
+  agent: string;
+  human: string;
+  agree: boolean;
+  /** agent 给的理由 */
+  reason?: string;
+};
 export type MsgRef = { channel: string; ts: string };
 
 export type ReqStatus = "awaiting_designer" | "sent_to_pm" | "declined" | "answered" | "superseded";
@@ -29,6 +70,8 @@ export type ReqEntry = {
   answer_msg?: MsgRef;
   pm_user?: string;
   sent_at?: string;
+  /** 预审原来提了几条 P0（你在发给产品前删改之前），算 P0 采纳率用 */
+  proposed?: number;
   answers?: Answer[];
   other?: string;
   answered_at?: string;
@@ -86,6 +129,8 @@ export type ReviewEntry = {
   muted?: boolean;
   no_design?: boolean;
   drafts?: string[];
+  /** 质检没过（已退回重审过一次仍有问题）时的问题清单，消息里会写出来 */
+  check_problems?: string[];
 };
 
 // ---- 出稿任务（机器人写 draft-jobs/<id>.json，出稿定时任务领取）----
@@ -109,6 +154,8 @@ export type DraftJob = {
   share_for?: string;
   /** 网页端页面出到的 Claude Design 画布；重出、按答复补出、更新分享页都接着改这张画布 */
   canvas_url?: string;
+  /** 机器质检退回：上一版缺的东西。出稿助手只补齐这些，不改已有设计 */
+  qc_fix?: string[];
   branch: string;
   worktree: string;
   created_at: string;
@@ -136,6 +183,8 @@ export type DraftResult = {
   canvas_url?: string;
   error?: string;
   finished_at?: string;
+  /** 出稿助手的自评：如果它是设计，会点「快审通过」还是「重出」。只用来算一致率，不影响流程 */
+  self_review?: { verdict: "approve" | "redo"; reason: string };
 };
 export type DraftStatus = "queued" | "running" | "done" | "failed" | "approved" | "redone" | "cancelled";
 export type DraftEntry = {
@@ -147,7 +196,16 @@ export type DraftEntry = {
   /** 快审通过后台账改成的阶段 */
   stage?: string;
   approved_at?: string;
+  /** 过稿通过（看板点的，或 Meegle「UI/UX 设计」节点走完自动转的） */
+  passed_at?: string;
+  passed_by?: "board" | "meegle";
+  /** 过稿通过时顺手完成 Meegle 节点：回写任务 id 和结果 */
+  pass_op_id?: string;
+  /** 「发给产品研发看」：私信了谁 */
+  review_shares?: { at: string; to: string[] }[];
   shots_uploaded?: boolean;
+  /** 质检问题：退回补出时记的是退回原因；补出后还没过时消息里会写出来 */
+  qc_problems?: string[];
 };
 
 export type ErrorEntry = { id: string; text: string; retry: string; msg?: MsgRef; done?: boolean };
@@ -165,8 +223,26 @@ export type State = {
   auto_draft?: Record<string, { at: string; note?: string }>;
   /** 看板「往后排」：这个迭代排不下，往后推。Meegle 评论和设计排期由「Meegle 回写」定时任务执行 */
   postpones?: Record<string, Postpone>;
+  /** 看板「建议排期」填进 Meegle「UI/UX 设计」排期的记录 */
+  /** 请假（或公司放假）：排期算工作日时跳过 */
+  leaves?: { id: string; start: string; end: string; note?: string; at: string }[];
+  /** 转给其他设计师的需求 */
+  handoffs?: Record<string, { to_email: string; to_name: string; at: string; op_id?: string; meegle: "queued" | "done" | "failed" | "skip"; meegle_error?: string; slack: "sent" | "failed" | "skip" }>;
+  /** 转交过的设计师，看板弹框里当候选 */
+  designers?: { email: string; name: string }[];
+  /** 下个迭代排期：你点「看过了」的时间和当时这个迭代里有哪些需求（按迭代日期） */
+  sched_reviews?: Record<string, { at: string; ids: string[] }>;
+  /** 排期提醒已经私信过的原因（按迭代），同样的原因只发一次 */
+  review_pings?: Record<string, string>;
+  /** manual：你在卡片上手动定的（建议排期把它当固定安排）；meegle：local 表示只记在看板上、没写 Meegle */
+  sched_writes?: Record<string, { start: string; end: string; days: number; at: string; op_id?: string; meegle: "queued" | "done" | "failed" | "local"; meegle_error?: string; manual?: boolean }>;
   /** 补分享页的任务：任务 id → 对应的出稿 */
   share_jobs?: Record<string, { draft_id: string; status: "queued" | "running" | "done" | "failed"; created_at: string; error?: string }>;
+  /** 预审结果质检没过、已退回重审的需求：下一份结果到了不管过没过都照常私信，然后删掉这条 */
+  review_checks?: Record<string, { review_id: string; problems: string[]; at: string }>;
+  /** 对预审结论的纠正记录（corrections.ts） */
+  corrections?: Correction[];
+  decisions?: Decision[];
 };
 
 export type Postpone = {
@@ -192,6 +268,10 @@ export type MeegleOp = {
   req_name: string;
   comment?: { content: string; mention_email?: string };
   schedule?: { node: string; start: string; end: string; points: number; owner_email: string };
+  /** 转给其他设计师：把 role_key 角色从 from 换成 to，节点负责人跟着换 */
+  handoff?: { role_key: string; node: string; from_email: string; to_email: string };
+  /** 过稿通过：把这个节点点完成（有没填的必填项就不点） */
+  finish_node?: { node: string };
   created_at: string;
 };
-export type MeegleOpResult = { id: string; status: "ok" | "error"; comment?: "ok" | string; schedule?: "ok" | string; error?: string; finished_at?: string };
+export type MeegleOpResult = { id: string; status: "ok" | "error"; comment?: "ok" | string; schedule?: "ok" | string; handoff?: "ok" | string; finish_node?: "ok" | string; error?: string; finished_at?: string };
