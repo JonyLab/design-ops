@@ -44,7 +44,7 @@ export async function checkDraft(job: DraftJob, r: DraftResult, base = BASE): Pr
   if (!shots.length) problems.push("一张截图都没有，快审只能打开链接看");
   else if (bad.length) problems.push(`${bad.length} 张截图找不到文件或是空的`);
 
-  if (job.pages.some((p) => isWeb(p.method))) {
+  if (job.pages.some((p) => isWeb(p.method)) && !job.no_publish) {
     if (!r.share_url) problems.push("没有分享页链接");
     if (!r.demo_url) problems.push("没有可操作 demo 的链接");
     const [s, d] = await Promise.all([r.share_url ? broken(r.share_url) : undefined, r.demo_url ? broken(r.demo_url) : undefined]);

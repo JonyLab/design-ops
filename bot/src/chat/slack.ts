@@ -18,10 +18,45 @@ const pt = (text: string, n = 75) => ({ type: "plain_text" as const, text: trunc
 const CHUNK = 10;
 const SEP = "__";
 
+type Cell = Extract<Block, { t: "table" }>["rows"][number][number];
+const cell = (c: Cell) => {
+  const x = typeof c === "string" ? { text: c } : c;
+  const text = trunc(x.text || "—", 200);
+  if (!("url" in x && x.url) && !("bold" in x && x.bold)) return { type: "raw_text", text };
+  return {
+    type: "rich_text",
+    elements: [{ type: "rich_text_section", elements: ["url" in x && x.url ? { type: "link", url: x.url, text } : { type: "text", text, style: { bold: true } }] }],
+  };
+};
+
 export function renderBlocks(blocks: Block[]): KnownBlock[] {
   return blocks.map((b, bi): KnownBlock => {
     if (b.t === "md") return mdBlock(b.text);
     if (b.t === "ctx") return ctxBlock(b.texts);
+    // 卡片、表格、列表是 Slack 2025 年后的新零件，@slack/types 里还没有类型
+    if (b.t === "card") {
+      const links = (b.links ?? []).filter((l) => l.url).map((l, i) => ({ type: "button", action_id: `open_link_card_${bi}_${i}`, url: l.url, text: pt(l.text) }));
+      return {
+        type: "card",
+        title: { type: "mrkdwn", text: trunc(b.title, 150) },
+        ...(b.subtitle ? { subtitle: { type: "mrkdwn", text: trunc(b.subtitle, 150) } } : {}),
+        ...(b.body ? { body: { type: "mrkdwn", text: trunc(b.body, 200) } } : {}),
+        ...(links.length ? { actions: links } : {}),
+      } as unknown as KnownBlock;
+    }
+    if (b.t === "table")
+      return {
+        type: "table",
+        column_settings: b.columns.map(() => ({ is_wrapped: true })),
+        rows: [b.columns.map((c) => cell({ text: c, bold: true })), ...b.rows.slice(0, 99).map((r) => b.columns.map((_, i) => cell(r[i] ?? "")))],
+      } as unknown as KnownBlock;
+    if (b.t === "list")
+      return {
+        type: "rich_text",
+        elements: [
+          { type: "rich_text_list", style: b.ordered ? "ordered" : "bullet", elements: b.items.map((t) => ({ type: "rich_text_section", elements: [{ type: "text", text: trunc(t, 400) }] })) },
+        ],
+      } as unknown as KnownBlock;
     const elements: (Button | Overflow)[] = b.buttons.slice(0, 4).map((x, i) =>
       x.url
         ? { type: "button", action_id: `open_link_${bi}_${i}`, url: x.url, text: pt(x.text) }
@@ -130,6 +165,10 @@ export function createSlack(): Messenger {
       const u = r?.user;
       return u?.id ? { id: u.id, name: u.profile?.display_name || u.real_name || undefined } : undefined;
     },
+    async userEmail(id) {
+      const r = await client.users.info({ user: id }).catch(() => undefined);
+      return r?.user?.profile?.email?.toLowerCase() || undefined;
+    },
     async listPeople() {
       const out: { name: string; email: string; title: string }[] = [];
       let cursor: string | undefined;
@@ -149,8 +188,8 @@ export function createSlack(): Messenger {
       if (!r.channel?.id) throw new Error("打不开私信");
       return r.channel.id;
     },
-    async post(to, m) {
-      const r = await client.chat.postMessage({ channel: to, ...msg(m) });
+    async post(to, m, thread) {
+      const r = await client.chat.postMessage({ channel: to, ...msg(m), ...(thread ? { thread_ts: thread.ts } : {}) });
       return { channel: r.channel as string, ts: r.ts as string };
     },
     async update(ref, m) {
@@ -162,8 +201,13 @@ export function createSlack(): Messenger {
     async sendText(to, text) {
       await client.chat.postMessage({ channel: to, text, unfurl_links: false, unfurl_media: false });
     },
-    async uploadImages(to, files, comment) {
-      await client.files.uploadV2({ channel_id: to, initial_comment: comment, file_uploads: files.map((p) => ({ file: p, filename: basename(p) })) });
+    async uploadImages(to, files, comment, thread) {
+      await client.files.uploadV2({
+        channel_id: thread?.channel ?? to,
+        ...(thread ? { thread_ts: thread.ts } : {}),
+        initial_comment: comment,
+        file_uploads: files.map((p) => ({ file: p, filename: basename(p) })),
+      });
     },
     async permalink(ref) {
       const r = await client.chat.getPermalink({ channel: ref.channel, message_ts: ref.ts });
@@ -193,6 +237,18 @@ export function createSlack(): Messenger {
         await ack();
         await h.run(sub);
       });
+    },
+    onMessage(fn) {
+      // 私信里的问题：直接发的回复挂在这条下面；Slack 顶栏代理对话里的挂在对话串里
+      app.message(async ({ message }) => {
+        const m = message as { text?: string; user?: string; ts?: string; thread_ts?: string; subtype?: string; bot_id?: string; channel?: string; channel_type?: string };
+        if (m.channel_type !== "im" || m.subtype || m.bot_id || !m.user || !m.text?.trim() || !m.ts || !m.channel) return;
+        const anchor = { channel: m.channel, ts: m.thread_ts ?? m.ts };
+        await fn({ user: m.user, text: m.text.trim(), anchor, convo: m.thread_ts ?? m.channel }).catch((err) => console.error("[message]", err));
+      });
+    },
+    async setStatus(m, status) {
+      await client.assistant.threads.setStatus({ channel_id: m.anchor.channel, thread_ts: m.anchor.ts, status }).catch(() => undefined);
     },
     async start() {
       await app.start();

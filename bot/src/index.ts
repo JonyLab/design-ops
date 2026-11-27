@@ -8,19 +8,22 @@ import {
   BASE, DESIGN_REPO, DRAFT_ROOT, JOBS, JOBS_DONE, JOBS_RUNNING, OUTBOX, OUTBOX_DONE, REPLIES, RESULTS, RESULTS_DONE,
   flushPatches, isTest, meegleUrl, TRACKER, loadState, logEvent, now, patchShadow, readShadow, saveState, stamp, trunc, writeJsonAtomic,
 } from "./store";
-import { reviewNudge, startBoard, suggestAll, suggestFor, type ReviewNudge, type SuggestItem } from "./board";
+import { myTodoCards, reviewNudge, startBoard, suggestAll, suggestFor, type ReviewNudge, type SuggestItem } from "./board";
 import { ledgerUpdate } from "./ledger";
+import { ANSWER_WORKDAYS, DESIGNER_SLOTS, PM_SLOTS, addWorkdays, bjDate, dueSlot, logNotify, markSlot, md as mdDate, nextSlot, tierFor, urgent } from "./notify";
 import { MEEGLE_OPS, MEEGLE_RESULTS, MEEGLE_RESULTS_DONE, kickMeegle } from "./meegle";
+import { registerTog } from "./agent-chat";
 import { addCorrection, recordP0Edits } from "./corrections";
 import { recordDecision, recordPagePick, recordSendPm } from "./decisions";
 import { checkDraft } from "./draft-check";
-import { checkReview } from "./review-check";
+import { checkReview, reportFile } from "./review-check";
 import { kickReview, kickRunner, watchJobs } from "./runner";
 import { kickSync, type SyncResult } from "./sync";
-import type { Answer, DraftEntry, MeegleOp, MeegleOpResult, Question, DraftJob, DraftResult, MsgRef, ReqEntry, Request, Review, ReviewEntry, State } from "./types";
+import { applyDsResult, applyDsSync, dsSyncItems, ingestDsBacklog, registerDs, retryDsItem } from "./ds-backlog";
+import type { Answer, DigestItem, DraftEntry, MeegleOp, MeegleOpResult, Question, DraftJob, DraftResult, MsgRef, ReqEntry, Request, Review, ReviewEntry, State } from "./types";
 import {
   answerBlocks, draftModal, draftResultBlocks, draftStatusBlocks, errorBlocks, followupModal, isDeep, legacyDesignerBlocks,
-  NA_ANSWER, normMethod, pageState, pmBlocks, previewModal, redoModal, replyModal, reviewBlocks, sendPmModal, tweakModal,
+  NA_ANSWER, normMethod, pageState, pmBlocks, previewModal, redoModal, replyModal, reviewBlocks, sendPmModal, tweakModal, UX_PRINCIPLES,
 } from "./ui";
 
 const DESIGNER_EMAIL = process.env.DESIGNER_EMAIL ?? "";
@@ -59,8 +62,91 @@ async function getDm(): Promise<string> {
   return dmChannel;
 }
 
-async function post(to: string, text: string, blocks: Block[]): Promise<MsgRef> {
-  return chat.post(to, { text, blocks });
+async function post(to: string, text: string, blocks: Block[], thread?: MsgRef): Promise<MsgRef> {
+  return chat.post(to, { text, blocks }, thread);
+}
+
+// ---- 给你的消息：按注意力分档（notify.ts）----
+/** 一件事要告诉你：急的马上发，不急的进 10:00 / 16:00 汇总，过程通知不发 */
+async function toDesigner(s: State, item: Omit<DigestItem, "at">, tier = tierFor(s, item.kind, item.wid)) {
+  if (tier === "quiet") return;
+  if (tier === "now") {
+    await renderItem(s, { ...item, at: new Date().toISOString() }, await getDm());
+    logNotify({ to: "designer", role: "designer", tier: "now", kind: item.kind, wid: item.wid });
+    return;
+  }
+  const q = (s.digest_queue ??= []);
+  // 同一件事（同一条需求的新预审、同一份稿子）只留最新一条
+  const i = q.findIndex((x) => x.kind === item.kind && x.key === item.key);
+  if (i >= 0) q.splice(i, 1);
+  q.push({ ...item, at: new Date().toISOString() });
+}
+/** 画一件事的卡片：review / draft_result / answer / error 按最新状态重画，并把消息位置记回去，之后照常更新 */
+async function renderItem(s: State, it: DigestItem, ch: string, thread?: MsgRef) {
+  switch (it.kind) {
+    case "review": {
+      const e = s.reviews![it.key];
+      if (!e || e.muted) return;
+      e.msg = await post(ch, e.review.title, reviewBlocks(e, reqOf(s, e), latestDraft(s, it.key)), thread);
+      return;
+    }
+    case "draft_result": {
+      const d = s.drafts![it.key];
+      if (!d?.result || d.status === "redone" || d.status === "cancelled") return;
+      d.result_msg = await post(ch, `${d.result.status === "ok" ? "出稿完成" : "出稿失败"} · ${d.job.req_name}`, draftResultBlocks(d), thread);
+      await uploadShots(d);
+      return;
+    }
+    case "answer": {
+      const e = s.requests[it.key];
+      if (!e) return;
+      e.answer_msg = await post(ch, `${e.req.pm_name} 答复了 ${e.req.req_name}`, answerBlocks(e), thread);
+      return;
+    }
+    case "error": {
+      const er = s.errors![it.key];
+      if (!er || er.done) return;
+      er.msg = await post(ch, `⚠️ ${er.text}`, errorBlocks(er.text, er.id, false), thread);
+      return;
+    }
+    default:
+      if (it.blocks) await post(ch, it.text ?? it.line, it.blocks, thread);
+  }
+}
+/** 出稿截图传到结果消息的回复里（不单独占一条私信）；传不上去时告诉你截图在本机哪个文件夹 */
+async function uploadShots(d: DraftEntry) {
+  const shots = (d.result?.screenshots ?? []).map((p) => reportFile(p, BASE)).filter((p): p is string => !!p).slice(0, 4);
+  if (!shots.length || !d.result_msg) return;
+  await chat
+    .uploadImages(d.result_msg.channel, shots, `${d.job.req_name} · 出稿截图`, d.result_msg)
+    .then(() => (d.shots_uploaded = true))
+    .catch(async (err) => {
+      console.error("[upload]", err?.data ?? err);
+      await reply(d.result_msg, `截图没能传到${chat.name}（检查机器人的上传图片权限），在本机这个文件夹：\n\`${dirname(shots[0])}\``);
+    });
+}
+/** 到点发汇总：一条消息列出新到的事和轮到你的事，每件事的卡片和按钮挂在回复里 */
+async function flushDesignerDigest(s: State) {
+  const slot = dueSlot(s, "designer", DESIGNER_SLOTS);
+  if (!slot) return;
+  const items = s.digest_queue ?? [];
+  const todo = myTodo(s).filter((t) => !items.some((it) => it.wid === t.id));
+  markSlot(s, "designer", slot);
+  if (!items.length && !(slot.endsWith(DESIGNER_SLOTS[0]) && todo.length)) return;
+  const morning = slot.endsWith(DESIGNER_SLOTS[0]);
+  const lines = [
+    ...items.map((it) => `• ${it.line}`),
+    ...(todo.length ? [`${items.length ? "\n" : ""}*还在等你的*`, ...todo.slice(0, 8).map((t) => `• ${t.name}：${t.next}`)] : []),
+    ...(todo.length > 8 ? [`…还有 ${todo.length - 8} 件，看板「需求工作台」里看`] : []),
+  ];
+  const head = `*${morning ? "上午" : "下午"}汇总* · 新到 ${items.length} 件${todo.length ? ` · 还在等你 ${todo.length} 件` : ""}`;
+  const parent = await post(await getDm(), `${morning ? "上午" : "下午"}汇总：新到 ${items.length} 件`, [
+    { t: "md", text: `${head}\n${lines.join("\n")}` },
+    { t: "ctx", texts: [`每件事的详情和按钮在下面的回复里 · 急的事不等汇总，马上私信你 · <http://localhost:4317|看板>`] },
+  ]);
+  for (const it of items) await renderItem(s, it, parent.channel, parent).catch((err) => console.error("[digest]", it.kind, it.key, err?.data ?? err));
+  s.digest_queue = [];
+  logNotify({ to: "designer", role: "designer", tier: "digest", kind: "digest", n: items.length });
 }
 async function update(ref: MsgRef | undefined, text: string, blocks: Block[]) {
   if (ref) await chat.update(ref, { text, blocks });
@@ -68,6 +154,8 @@ async function update(ref: MsgRef | undefined, text: string, blocks: Block[]) {
 async function reply(ref: MsgRef | undefined, text: string) {
   if (ref) await chat.reply(ref, text);
 }
+
+const myTodo = (_s: State) => myTodoCards();
 
 // ---- 查询 ----
 const reqOf = (s: State, e?: ReviewEntry) => (e?.pm_req_id ? s.requests[e.pm_req_id] : undefined);
@@ -112,8 +200,8 @@ async function ledger(s: State, wid: string, fields: Record<string, unknown>, wh
 
 async function postError(s: State, text: string, retry: string) {
   const id = `e${Date.now()}`;
-  const msg = await post(await getDm(), `⚠️ ${text}`, errorBlocks(text, id, false));
-  s.errors![id] = { id, text, retry, msg };
+  s.errors![id] = { id, text, retry };
+  await toDesigner(s, { kind: "error", key: id, line: `⚠️ 出错了：${trunc(text.split("\n")[0], 60)}` });
 }
 
 // ---- 发给产品（只在设计点了「发给产品」之后调用）----
@@ -127,14 +215,60 @@ async function sendToPm(s: State, e: ReqEntry) {
     if (!pmId) throw new Error(`找不到 ${e.req.pm_email}`);
     e.pm_user = pmId;
     e.status = "sent_to_pm";
-    e.sent_at = now();
-    e.pm_msg = await post(pmId, e.req.title, pmBlocks(e, designer));
+    // 不急的排进这位产品的汇总（10:30 / 16:30 一条）；急的需求、你的追问、测试马上发
+    const wid = e.req.work_item_id;
+    if (process.env.NOTIFY_MODE === "now" || isTest(wid) || isTest(e.req.id) || e.origin === "followup" || urgent(s, wid)) {
+      await deliverToPm(e, pmId, designer);
+      logNotify({ to: e.req.pm_name, role: "pm", tier: "now", kind: "pm_request", wid });
+    } else {
+      e.queued_at = now();
+      const q = ((s.pm_queue ??= {})[pmId] ??= []);
+      if (!q.includes(e.req.id)) q.push(e.req.id);
+    }
     await refreshDesignerView(s, e);
     if (e.origin === "followup")
       await reply(s.requests[e.parent_id ?? ""]?.answer_msg, `已把补充问题发给 ${e.req.pm_name}：${e.req.questions[0]?.question ?? ""}`);
   } catch (err) {
     e.status = "awaiting_designer";
     await postError(s, `发给 ${e.req.pm_name} 失败：${String(err)}`, `sendpm|${e.req.id}`);
+  }
+}
+
+/** 真正把一组问题发到产品那里（单独一条，或挂在汇总消息的回复里）；从这一刻算 3 个工作日的答复期 */
+async function deliverToPm(e: ReqEntry, ch: string, designer: string, thread?: MsgRef) {
+  e.sent_at = now();
+  e.due = addWorkdays(ANSWER_WORKDAYS);
+  e.pm_msg = await post(ch, e.req.title, pmBlocks(e, designer), thread);
+}
+/** 到点发产品汇总：每位产品一条，列出要定的需求，每个需求的问题和「逐条回复」挂在回复里 */
+async function flushPmDigest(s: State) {
+  const slot = dueSlot(s, "pm", PM_SLOTS);
+  if (!slot) return;
+  markSlot(s, "pm", slot);
+  const designer = await getDesigner();
+  for (const [pmId, ids] of Object.entries(s.pm_queue ?? {})) {
+    const reqs = ids.map((id) => s.requests[id]).filter((e): e is ReqEntry => !!e && e.status === "sent_to_pm" && !e.pm_msg);
+    if (!reqs.length) {
+      delete s.pm_queue![pmId];
+      continue;
+    }
+    const n = reqs.reduce((x, e) => x + e.req.questions.length, 0);
+    const due = addWorkdays(ANSWER_WORKDAYS);
+    try {
+      const parent = await post(pmId, `设计预审：${reqs.length} 个需求共 ${n} 个问题等你定`, [
+        { t: "md", text: `*设计预审 · ${reqs.length} 个需求共 ${n} 个问题等你定*\n${reqs.map((e) => `• ${e.req.req_name}：${e.req.questions.length} 个问题`).join("\n")}` },
+        { t: "ctx", texts: [`每个需求的问题和「逐条回复」在下面的回复里，每条都附了建议答案，同意就直接提交。*${mdDate(due)}* 前没回的，按建议答案处理，之后想改随时能改。有疑问找 <@${designer}>。`] },
+      ]);
+      for (const e of reqs) {
+        await deliverToPm(e, parent.channel, designer, parent);
+        await refreshDesignerView(s, e);
+      }
+      logNotify({ to: reqs[0].req.pm_name, role: "pm", tier: "digest", kind: "pm_request", n: reqs.length });
+      delete s.pm_queue![pmId];
+    } catch (err) {
+      console.error("[pm-digest]", err);
+      await postError(s, `给 ${reqs[0].req.pm_name} 的汇总没发出去：${String(err)}`, `sendpm|${reqs[0].req.id}`);
+    }
   }
 }
 
@@ -148,7 +282,9 @@ function queueJob(s: State, job: DraftJob) {
   return d;
 }
 async function announceJob(s: State, d: DraftEntry) {
-  d.status_msg = await post(await getDm(), `出稿任务已排队 · ${d.job.req_name}`, draftStatusBlocks(d));
+  // 「已排队」是过程通知：预审消息和看板上都会显示，不再单独私信（测试数据照发，方便看）
+  if (tierFor(s, "draft_status", d.job.work_item_id) !== "quiet" || isTest(d.job.work_item_id))
+    d.status_msg = await post(await getDm(), `出稿任务已排队 · ${d.job.req_name}`, draftStatusBlocks(d));
   await refreshReview(s, d.job.work_item_id);
   await ledger(s, d.job.work_item_id, { 阶段: "出稿中", 下一步: `AI 出稿中（${d.job.pages.map((p) => p.name).join("、")}）` }, d.status_msg);
 }
@@ -170,6 +306,65 @@ function lastCanvas(s: State, wid: string): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * 设计系统发了新版（出稿助手检查到后写 outbox/ds_update-*.json）：给还在进行中的稿子各排一个「换设计系统」任务。
+ * 复用重出流程；不改台账阶段、不自动发布 分享平台（设计师确认后点「重新导出分享页」）。
+ * 跳过：已完成、不需要设计、测试需求、正在出稿的（等它出完，下次设计系统检查会再排）。
+ */
+async function ingestDsUpdate(s: State, u: { ds_url: string; ds_title?: string; version: string }) {
+  const title = u.ds_title ?? "设计系统";
+  const queued: string[] = [];
+  const skipped: string[] = [];
+  for (const [wid, e] of Object.entries(s.reviews!)) {
+    if (isTest(wid) || e.no_design) continue;
+    const ids = (e.drafts ?? []).filter((id) => s.drafts![id]?.status !== "cancelled");
+    const last = ids.length ? s.drafts![ids[ids.length - 1]] : undefined;
+    const canvas = last && (last.result?.canvas_url ?? last.job.canvas_url);
+    if (!last || !canvas) continue;
+    if (last.stage === "已完成") continue;
+    if (last.status === "queued" || last.status === "running") {
+      skipped.push(`${last.job.req_name}（正在出稿）`);
+      continue;
+    }
+    if (last.job.ds_upgrade?.version === u.version) continue;
+    const d = queueJob(
+      s,
+      redoJob(last.job, {
+        canvas_url: canvas,
+        ds_upgrade: { ds_url: u.ds_url, ds_title: title, version: u.version },
+        no_publish: true,
+        feedback: undefined,
+        qc_fix: undefined,
+        mode: undefined,
+        note: `设计系统「${title}」发了新版：只把画布里的设计系统换成新版，修好因此坏掉的屏，不改设计`,
+        attempt: 1,
+      }),
+    );
+    d.stage = last.stage;
+    queued.push(d.job.req_name);
+    await refreshReview(s, wid);
+  }
+  logEvent({ type: "ds_update", ds_url: u.ds_url, version: u.version, queued, skipped });
+  if (!queued.length && !skipped.length) return;
+  await post(
+    await getDm(),
+    `设计系统「${title}」发了新版`,
+    [
+      {
+        t: "md",
+        text:
+          `*🎨 设计系统「${title}」发了新版*\n` +
+          (queued.length ? `已排队把 ${queued.length} 份稿子换成新版：${queued.join("、")}。换完逐份发「出稿完成」，附新截图。\n` : "") +
+          (skipped.length ? `暂时跳过：${skipped.join("、")}，出完后下次检查再换。\n` : "") +
+          `说明页和 demo 不会自动更新，你看过没问题再在看板上点「画布改完了，重新导出分享页」。`,
+      },
+    ],
+  );
+}
+
+// 设计系统待优化（ds-backlog.ts）用到的发消息和状态函数
+const dsDeps = { post, update, getDm, withState };
 
 // ---- 轮询：预审结果、异常、旧格式请求 ----
 async function ingestReview(s: State, rv: Review) {
@@ -206,7 +401,7 @@ async function ingestReview(s: State, rv: Review) {
   }
   s.reviews![wid] = e;
   if (old?.msg) await update(old.msg, old.review.title, reviewBlocks(old, reqOf(s, old), latestDraft(s, wid), true));
-  if (!e.muted) e.msg = await post(await getDm(), rv.title, reviewBlocks(e, reqOf(s, e), latestDraft(s, wid)));
+  if (!e.muted) await toDesigner(s, { kind: "review", key: wid, wid, line: `📋 预审完成：${rv.title}` });
   await autoDraftOnReview(s, wid);
 }
 
@@ -217,6 +412,8 @@ async function pollOutbox(s: State) {
     try {
       const data = JSON.parse(readFileSync(path, "utf8"));
       if (data.kind === "review") await ingestReview(s, data as Review);
+      else if (data.kind === "ds_backlog") await ingestDsBacklog(s, data, dsDeps);
+      else if (data.kind === "ds_update") await ingestDsUpdate(s, data as { ds_url: string; ds_title?: string; version: string });
       else if (data.kind === "error") {
         const ids: string[] = data.work_item_ids ?? [];
         await postError(s, `${data.title ?? "PRD 预审运行出错"}\n${data.detail ?? ""}`, `task|${ids.join(",")}`);
@@ -263,7 +460,11 @@ function linkDraft(s: State, r: DraftResult): DraftEntry | undefined {
 
 /** 补分享页：出稿助手在已有分支上截图、做分享页传分享平台，不改代码 */
 async function queueShare(draftId: string, note?: string): Promise<string> {
-  return withState(async (s) => {
+  return withState((s) => queueShareIn(s, draftId, note));
+}
+/** 同上，用于已经在 withState 里的地方（quiet：不在 Slack 回帖，由调用方自己说） */
+async function queueShareIn(s: State, draftId: string, note?: string, quiet = false): Promise<string> {
+  {
     const d = s.drafts![draftId];
     if (!d || (d.status !== "done" && d.status !== "approved")) throw new Error("稿子出完之后才能生成分享页");
     // 已有分享页但还没有可操作 demo 的（demo 功能上线前出的），允许再补一次
@@ -290,13 +491,14 @@ async function queueShare(draftId: string, note?: string): Promise<string> {
     delete job.redo_of;
     writeJsonAtomic(join(JOBS, `${id}.json`), job);
     (s.share_jobs ??= {})[id] = { draft_id: draftId, status: "queued", created_at: job.created_at };
+    if (quiet) return "已排队重新导出";
     if (canvas) {
       await reply(d.result_msg ?? d.status_msg, "已让出稿助手按画布现在的样子重新导出分享页和 demo，链接不变，好了会回在这里。");
       return "已排队，出稿助手按画布现在的样子重新导出，链接不变";
     }
     await reply(d.result_msg ?? d.status_msg, "已让出稿助手补一份分享页，10 分钟内开始，好了会回在这里。");
     return "已排队，出稿助手 10 分钟内开始截图、做分享页，好了卡片上会出现「打开预览」";
-  });
+  }
 }
 /** 补分享页任务的结果：把地址写回原来那次出稿，更新聊天消息 */
 async function applyShareResult(s: State, r: DraftResult): Promise<boolean> {
@@ -375,23 +577,34 @@ async function pollDrafts(s: State) {
       continue;
     }
     if (problems.length) d.qc_problems = problems;
-    const ch = await getDm();
-    const shots = (r.screenshots ?? []).filter((p) => existsSync(p)).slice(0, 4);
-    if (shots.length) {
-      await chat
-        .uploadImages(ch, shots, `${d.job.req_name} · 出稿截图`)
-        .then(() => (d.shots_uploaded = true))
-        .catch((err) => console.error("[upload]", err?.data ?? err));
-    }
-    d.result_msg = await post(ch, `${r.status === "ok" ? "出稿完成" : "出稿失败"} · ${d.job.req_name}`, draftResultBlocks(d));
-    if (shots.length && !d.shots_uploaded)
-      await reply(
-        d.result_msg,
-        `截图没能传到${chat.name}（检查机器人的上传图片权限），在本机这个文件夹：\n\`${dirname(shots[0])}\``,
+    // 换完设计系统、没有坏屏：之前导出过分享页的，自动按新画布重新导出（链接不变）
+    let reshared = false;
+    if (r.status === "ok" && d.job.ds_upgrade && !problems.length && r.self_review?.verdict !== "redo") {
+      const hadShare = Object.values(s.drafts!).some(
+        (x) => x.job.work_item_id === d.job.work_item_id && x.job.id !== d.job.id && (x.result?.share_url || x.result?.preview?.url),
       );
+      if (hadShare)
+        reshared = await queueShareIn(s, d.job.id, "设计系统换新版后自动重新导出：稿子没改，只按画布现在的样子更新说明页和 demo", true)
+          .then(() => true)
+          .catch((err) => (console.error("[ds-reshare]", err), false));
+    }
+    await toDesigner(s, {
+      kind: "draft_result",
+      key: d.job.id,
+      wid: d.job.work_item_id,
+      line:
+        r.status !== "ok"
+          ? `⚠️ 出稿失败：${d.job.req_name}`
+          : d.job.ds_upgrade
+            ? reshared
+              ? `🎨 已换成新版设计系统：${d.job.req_name}（说明页和 demo 正在自动重新导出，链接不变）`
+              : `🎨 已换成新版设计系统：${d.job.req_name}（说明页和 demo 还是旧版，确认后点「重新导出分享页」）`
+            : `✅ 出稿完成，待快审：${d.job.req_name}（${d.job.pages.length} 页）`,
+    }, r.status === "ok" ? undefined : "digest");
     await update(d.status_msg, d.job.req_name, draftStatusBlocks(d));
     await refreshReview(s, d.job.work_item_id);
-    if (r.status === "ok")
+    // 换设计系统不改台账阶段（比如「待过稿」的稿子换完还是待过稿）
+    if (r.status === "ok" && !d.job.ds_upgrade)
       await ledger(s, d.job.work_item_id, { 阶段: "待快审", 下一步: `AI 稿已出，等快审（${whereText(d)}）` }, d.result_msg);
   }
 }
@@ -653,6 +866,7 @@ async function pollMeegle(s: State) {
       continue;
     }
     renameSync(path, join(MEEGLE_RESULTS_DONE, f));
+    if (await applyDsResult(s, r, dsDeps).catch((err) => (console.error("[ds] 回写结果处理失败", err), true))) continue;
     const sw = Object.entries(s.sched_writes ?? {}).find(([, w]) => w.op_id === r.id);
     if (sw) {
       sw[1].meegle = r.status === "ok" ? "done" : "failed";
@@ -677,9 +891,20 @@ async function pollMeegle(s: State) {
       r.comment && `评论${r.comment === "ok" ? "已发" : `没发上（${r.comment}）`}`,
       r.schedule && `设计排期${r.schedule === "ok" ? "已填" : `没填上（${r.schedule}）`}`,
     ].filter(Boolean).join("，");
-    await post(await getDm(), `${pd ? "过稿通过" : ho ? "转交" : sw ? "设计排期" : "往后排"} · Meegle ${r.status === "ok" ? "已写好" : "没写全"}`, [
-      { t: "md", text: `*${pd ? `过稿通过 · ${pd.job.req_name}` : ho ? `转给 ${ho[1].to_name}` : sw ? `设计排期 · ${sw[1].start.slice(5)}～${sw[1].end.slice(5)}` : "往后排"} · ${r.status === "ok" ? "Meegle 已写好" : "⚠️ Meegle 没写全"}*\n${parts || r.error || ""}${url ? `\n<${url}|在 Meegle 里看>` : ""}` },
-    ]).catch((err) => console.error("[meegle] 私信失败", err));
+    // 写好了是过程通知（看板上显示「已写进 Meegle」），不推；没写全才进汇总
+    const what = pd ? `过稿通过 · ${pd.job.req_name}` : ho ? `转给 ${ho[1].to_name}` : sw ? `设计排期 · ${sw[1].start.slice(5)}～${sw[1].end.slice(5)}` : "往后排";
+    await toDesigner(
+      s,
+      {
+        kind: "meegle",
+        key: r.id,
+        wid,
+        line: `⚠️ Meegle 没写全：${what}`,
+        text: `${what} · Meegle ${r.status === "ok" ? "已写好" : "没写全"}`,
+        blocks: [{ t: "md", text: `*${what} · ${r.status === "ok" ? "Meegle 已写好" : "⚠️ Meegle 没写全"}*\n${parts || r.error || ""}${url ? `\n<${url}|在 Meegle 里看>` : ""}` }],
+      },
+      r.status === "ok" ? tierFor(s, "meegle_ok", wid) : undefined,
+    ).catch((err) => console.error("[meegle] 私信失败", err));
   }
 }
 
@@ -764,9 +989,15 @@ async function maybeNudgeReview() {
   await withState(async (s) => {
     if (s.review_pings?.[n.iteration] === sig) return;
     const lines = n.reasons.map((r) => `• ${r.text}${r.names.length ? `：${r.names.join("、")}` : ""}`).join("\n");
-    await post(await getDm(), `${md(n.iteration)} 迭代该看排期了`, [
-      { t: "md", text: `*▲ ${md(n.iteration)} 迭代该看排期了*（${md(n.start)} 开工，建议 ${md(n.reviewBy)} 前排好）\n${lines}\n<http://localhost:4317/#schedule|在本机看板打开迭代排期>，看完在看板顶栏点「看过了」` },
-    ]);
+    await toDesigner(s, {
+      kind: "sched",
+      key: n.iteration,
+      line: `▲ ${md(n.iteration)} 迭代该看排期了（建议 ${md(n.reviewBy)} 前排好）`,
+      text: `${md(n.iteration)} 迭代该看排期了`,
+      blocks: [
+        { t: "md", text: `*▲ ${md(n.iteration)} 迭代该看排期了*（${md(n.start)} 开工，建议 ${md(n.reviewBy)} 前排好）\n${lines}\n<http://localhost:4317/#schedule|在本机看板打开迭代排期>，看完在看板顶栏点「看过了」` },
+      ],
+    });
     (s.review_pings ??= {})[n.iteration] = sig;
   });
 }
@@ -778,6 +1009,10 @@ async function poll() {
     await pollDrafts(s);
     await pollMeegle(s);
     await pollReviewDone(s);
+    // 注意力预算：到点发汇总；产品到期没回的按建议答案处理
+    await flushPmDigest(s).catch((err) => console.error("[pm-digest]", err));
+    await applyDueDefaults(s).catch((err) => console.error("[due-default]", err));
+    await flushDesignerDigest(s).catch((err) => console.error("[digest]", err));
   });
   await maybeNudgeReview().catch((err) => console.error("[review-nudge]", err));
   kickMeegle();
@@ -968,6 +1203,8 @@ async function redoDraft(id: string, fb: string): Promise<string> {
       branch: old.result?.branch ?? old.job.branch,
       worktree: old.result?.worktree ?? old.job.worktree,
       ...(canvas ? { canvas_url: canvas } : {}),
+      // 换设计系统的稿子点「重出」是要改设计：去掉「只换系统、不改设计、不发分享页」的标记，否则意见会被忽略
+      ...(old.job.ds_upgrade ? { ds_upgrade: undefined, no_publish: undefined, note: undefined } : {}),
     });
     await announceJob(s, queueJob(s, job));
     return "已按你的意见重新排队出稿";
@@ -1049,9 +1286,14 @@ async function pollReviewDone(s: State) {
     if (it.design_node_done_at) {
       const msg = await passInner(s, id, "meegle");
       patchShadow(s, wid, { design_node_done_at: null });
-      await post(await getDm(), `过稿结束 · ${d.job.req_name}`, [
-        { t: "md", text: `*${d.job.req_name} · 已完成*\nMeegle 上「UI/UX 设计」节点已经走完，看板和台账自动改成已完成。（${msg}）` },
-      ]).catch((err) => console.error("[review-done] 私信失败", err));
+      await toDesigner(s, {
+        kind: "pass",
+        key: id,
+        wid,
+        line: `🎉 已完成：${d.job.req_name}（Meegle「UI/UX 设计」节点走完了）`,
+        text: `过稿结束 · ${d.job.req_name}`,
+        blocks: [{ t: "md", text: `*${d.job.req_name} · 已完成*\nMeegle 上「UI/UX 设计」节点已经走完，看板和台账自动改成已完成。（${msg}）` }],
+      }).catch((err) => console.error("[review-done] 私信失败", err));
     } else if (!it.await_design_done && meegleIdOf(wid)) {
       patchShadow(s, wid, { await_design_done: true });
     }
@@ -1069,13 +1311,14 @@ async function refreshAll(): Promise<string> {
     })
     .filter(({ wid, mid, it }) => mid && !isTest(wid) && !it.handed_off && !it.no_design)
     .map(({ wid, mid, it }) => ({ wid, mid, watch_done: !!it.await_design_done }));
-  return kickSync(items, applySync);
+  return kickSync([...items, ...dsSyncItems(loadState())], applySync);
 }
 async function applySync(r: SyncResult) {
   await withState(async (s) => {
     const shadow = readShadow();
     const at = r.finished_at ?? new Date().toISOString();
     for (const [wid, x] of Object.entries(r.items ?? {})) {
+      if (applyDsSync(s, wid, x.meegle_nodes, at)) continue;
       const it = (shadow?.items[wid] ?? {}) as Record<string, any>;
       const patch: Record<string, unknown> = {};
       if (Array.isArray(x.meegle_nodes)) Object.assign(patch, { meegle_nodes: x.meegle_nodes, meegle_nodes_at: at });
@@ -1154,10 +1397,17 @@ chat.onAction("draft_redo", async (action) => {
   await chat.openForm(action, redoModal(action.value ?? ""));
 });
 chat.onSubmit("redo_submit", {
-  validate: (sub) => (str(sub.values, "fb") ? undefined : { fb: "写一句哪里不对" }),
+  validate: (sub) => (str(sub.values, "fb") || list(sub.values, "ux").length ? undefined : { fb: "写一句哪里不对" }),
   run: async (sub) => {
-    const fb = str(sub.values, "fb") ?? "";
+    let fb = str(sub.values, "fb") ?? "";
     if (list(sub.values, "missed").length) await noteMissed(sub.meta, fb);
+    const ux = list(sub.values, "ux").map(Number).filter((n) => UX_PRINCIPLES[n - 1]);
+    if (ux.length) {
+      const names = ux.map((n) => `${n} ${UX_PRINCIPLES[n - 1]}`);
+      const d = loadState().drafts![sub.meta];
+      if (d) logEvent({ type: "ux_violation", work_item_id: d.job.work_item_id, req_name: d.job.req_name, job_id: d.job.id, principles: ux, feedback: fb });
+      fb = `${fb}\n（违反体验原则：${names.join("；")}，按 ux-principles.md 的「出稿时怎么做」改）`;
+    }
     await redoDraft(sub.meta, fb);
   },
 });
@@ -1190,7 +1440,8 @@ function editedQuestions(sub: Submission): Question[] {
     .map((q, i) => {
       const text = str(sub.values, `q${i}`)?.trim();
       const opts = (str(sub.values, `o${i}`) ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
-      return text ? { short: q.short, question: text, ...(opts.length ? { options: opts } : {}) } : null;
+      const suggest = str(sub.values, `s${i}`)?.trim();
+      return text ? { short: q.short, question: text, ...(opts.length ? { options: opts } : {}), ...(suggest ? { suggest } : {}) } : null;
     })
     .filter((q): q is NonNullable<typeof q> => q !== null);
 }
@@ -1378,7 +1629,7 @@ async function sendPmPreview(wid: string): Promise<{ to: string; text: string }>
   const e = pendingRequest(loadState(), wid);
   if (!e) throw new Error("这条没有等你确认的问题了");
   const text = e.req.questions
-    .map((q) => [`【${q.short}】`, q.question, ...(q.options ?? []).map((o) => `- ${o}`)].join("\n"))
+    .map((q) => [`【${q.short}】`, q.question, ...(q.options ?? []).map((o) => `- ${o}`), ...(q.suggest ? [`建议：${q.suggest}`] : [])].join("\n"))
     .join("\n\n");
   return { to: e.req.pm_name, text };
 }
@@ -1405,9 +1656,12 @@ function parseQuestions(text: string): Question[] {
     .map((ls) => {
       const head = ls[0].match(/^【(.+)】$/);
       const body = head ? ls.slice(1) : ls;
-      const options = body.filter((l) => /^[-・•]\s*/.test(l)).map((l) => l.replace(/^[-・•]\s*/, "")).filter(Boolean);
-      const question = body.filter((l) => !/^[-・•]\s*/.test(l)).join("\n");
-      return { short: head?.[1] ?? trunc(question.replace(/\s+/g, ""), 14), question, ...(options.length ? { options } : {}) };
+      const isSug = (l: string) => /^建议[:：]/.test(l);
+      const suggest = body.find(isSug)?.replace(/^建议[:：]\s*/, "").trim();
+      const rest = body.filter((l) => !isSug(l));
+      const options = rest.filter((l) => /^[-・•]\s*/.test(l)).map((l) => l.replace(/^[-・•]\s*/, "")).filter(Boolean);
+      const question = rest.filter((l) => !/^[-・•]\s*/.test(l)).join("\n");
+      return { short: head?.[1] ?? trunc(question.replace(/\s+/g, ""), 14), question, ...(options.length ? { options } : {}), ...(suggest ? { suggest } : {}) };
     })
     .filter((q) => q.question);
 }
@@ -1466,40 +1720,67 @@ chat.onSubmit("reply_submit", { run: async (sub) => {
       for (const a of answers)
         if (a.na && !(e.answers ?? []).some((x) => x.short === a.short && x.na))
           addCorrection(s, { work_item_id: e.req.work_item_id, req_name: e.req.req_name, review_id: s.reviews![e.req.work_item_id]?.review.id, kind: "p0_not_needed", short: a.short, before: a.question, after: a.note });
-    const other = str(v, "other");
-    e.answers = answers;
-    e.other = other ?? undefined;
-    e.status = "answered";
-    e.answered_at = now();
-
-    const ts = new Date().toISOString().replace(/[:.]/g, "-");
-    writeFileSync(
-      join(REPLIES, `${e.req.work_item_id}-${ts}.json`),
-      JSON.stringify(
-        {
-          request_id: e.req.id,
-          work_item_id: e.req.work_item_id,
-          req_name: e.req.req_name,
-          pm_name: e.req.pm_name,
-          answered_by: sub.user,
-          answered_at: new Date().toISOString(),
-          doc_url: e.req.doc_url,
-          ...(e.origin === "followup" ? { followup_of: e.parent_id } : {}),
-          answers,
-          other,
-        },
-        null,
-        2,
-      ),
-    );
-
-    const designer = await getDesigner();
-    await update(e.pm_msg, e.req.title, pmBlocks(e, designer));
-    await refreshDesignerView(s, e);
-    if (e.answer_msg) await update(e.answer_msg, `${e.req.pm_name} 答复了 ${e.req.req_name}`, answerBlocks(e, false));
-    e.answer_msg = await post(await getDm(), `${e.req.pm_name} 答复了 ${e.req.req_name}`, answerBlocks(e));
+    await finishAnswer(s, e, answers, str(v, "other"), sub.user);
   });
 } });
+
+/** 产品提交了答复，或到期按建议答案处理：落盘（定时任务回填文档）、更新两边消息、告诉你 */
+async function finishAnswer(s: State, e: ReqEntry, answers: Answer[], other: string | undefined, by: string) {
+  e.answers = answers;
+  e.other = other ?? undefined;
+  e.status = "answered";
+  e.answered_at = now();
+  e.answered_by = by;
+  const ts = new Date().toISOString().replace(/[:.]/g, "-");
+  writeFileSync(
+    join(REPLIES, `${e.req.work_item_id}-${ts}.json`),
+    JSON.stringify(
+      {
+        request_id: e.req.id,
+        work_item_id: e.req.work_item_id,
+        req_name: e.req.req_name,
+        pm_name: e.req.pm_name,
+        answered_by: by,
+        answered_at: new Date().toISOString(),
+        doc_url: e.req.doc_url,
+        ...(e.origin === "followup" ? { followup_of: e.parent_id } : {}),
+        answers,
+        other,
+      },
+      null,
+      2,
+    ),
+  );
+  const designer = await getDesigner();
+  await update(e.pm_msg, e.req.title, pmBlocks(e, designer));
+  await refreshDesignerView(s, e);
+  if (e.answer_msg) await update(e.answer_msg, `${e.req.pm_name} 答复了 ${e.req.req_name}`, answerBlocks(e, false));
+  e.answer_msg = undefined;
+  const byDefault = by === "default";
+  await toDesigner(s, {
+    kind: "answer",
+    key: e.req.id,
+    wid: e.req.work_item_id,
+    line: byDefault
+      ? `⏰ ${e.req.pm_name} 到期没回，已按建议答案处理：${e.req.req_name}`
+      : `💬 ${e.req.pm_name} 答复了：${e.req.req_name}（${answers.filter((a) => a.choice || a.note).length}/${answers.length} 条）`,
+  });
+}
+
+/** 发给产品后到期还没回：有建议答案的按建议处理，产品之后随时能改 */
+async function applyDueDefaults(s: State) {
+  const today = bjDate();
+  for (const e of Object.values(s.requests)) {
+    if (e.status !== "sent_to_pm" || !e.due || today <= e.due || !e.pm_msg) continue;
+    if (!e.req.questions.some((q) => q.suggest)) continue;
+    const answers: Answer[] = e.req.questions.map((q) =>
+      q.suggest ? { short: q.short, question: q.question, choice: q.suggest, by_default: true } : { short: q.short, question: q.question },
+    );
+    await reply(e.pm_msg, `${mdDate(e.due)} 前没收到答复，已按每条的建议答案处理，设计会按这个出稿。要改随时点「修改答复」。`);
+    await finishAnswer(s, e, answers, undefined, "default");
+    logEvent({ type: "pm_default", work_item_id: e.req.work_item_id, request_id: e.req.id, n: answers.filter((a) => a.by_default).length });
+  }
+}
 
 // ---- 产品答复后：再问一句（设计写好问题、点发送才发）----
 chat.onAction("followup", async (action) => {
@@ -1543,7 +1824,12 @@ chat.onAction("retry", async (action) => {
     } else if (kind === "sendpm") {
       const e = s.requests[arg];
       if (e?.status === "awaiting_designer") await sendToPm(s, e);
-      note = e?.status === "sent_to_pm" ? `已发给 ${e.req.pm_name}` : "还是没发出去，见新的报错";
+      // 汇总没发出去的：点重试就单独马上发
+      else if (e?.status === "sent_to_pm" && !e.pm_msg && e.pm_user) {
+        await deliverToPm(e, e.pm_user, await getDesigner()).catch((x) => console.error("[retry-pm]", x));
+        if (e.pm_msg) for (const q of Object.values(s.pm_queue ?? {})) q.splice(0, q.length, ...q.filter((id) => id !== e.req.id));
+      }
+      note = e?.pm_msg ? `已发给 ${e.req.pm_name}` : e?.status === "sent_to_pm" ? `已排进 ${e.req.pm_name} 的汇总` : "还是没发出去，见新的报错";
     } else if (kind === "task") {
       const ids = arg ? arg.split(",").filter(Boolean) : [];
       for (const id of ids) patchShadow(s, id, { force_review: true });
@@ -1577,6 +1863,9 @@ async function searchPeople(q: string): Promise<Person[]> {
   return hit.sort((a, b) => score(a) - score(b)).slice(0, 8);
 }
 
+// Tog 的代理对话：研发、产品私信提问，交给设计 agent 作答
+registerTog({ getDesigner, getDm });
+registerDs(dsDeps);
 await chat.start();
 watchJobs();
 people().catch(() => {}); // 先把同事列表拉好，转交弹框里搜得快
@@ -1674,6 +1963,11 @@ startBoard({
       }
       case "unhandoff":
         return unhandoff(arg);
+      case "ds_retry": {
+        const msg = await withState(async (s) => retryDsItem(s, arg));
+        kickMeegle();
+        return msg;
+      }
       case "sched_review_ack": {
         const n = reviewNudge();
         if (!n || n.iteration !== arg) throw new Error("这个迭代现在不用看排期了，刷新一下");

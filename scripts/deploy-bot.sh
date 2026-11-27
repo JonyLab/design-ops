@@ -4,17 +4,27 @@ set -e
 SRC="$(cd "$(dirname "$0")/../bot" && pwd)"
 DST="$HOME/Library/Application Support/prd-review-bot"
 PLIST="$HOME/Library/LaunchAgents/local.design-ops.prd-review-bot.plist"
+# 先检查：类型、看板页面脚本能不能解析（tsc 查不到模板字符串里的前端脚本），不过就不部署
+(cd "$SRC" && bunx tsc --noEmit && bun sim/check-board.ts)
 mkdir -p "$DST" "$HOME/Library/Logs"
 rsync -a --delete --exclude logs "$SRC/" "$DST/"
 # 配置（邮箱、仓库路径、Meegle 链接模板）一起拷过去：launchd 起的进程读不了 ~/Documents
 CFG="$SRC/../config.env"
 [[ -f $CFG ]] || { echo "缺少 config.env：先 cp config.example.env config.env 并填好" >&2; exit 1; }
 cp "$CFG" "$DST/config.env"
+# Tog 答问要读设计系统规范，机器人读不了 ~/Documents，部署时拷一份过去（规范改了要重新部署才跟上）
+DS_SKILL_DIR="$(set -a; source "$CFG"; echo "${DS_SKILL_DIR:-}")"
+DS_DST="$HOME/Library/Application Support/prd-review-bot-ds"
+if [[ -n $DS_SKILL_DIR && -d $DS_SKILL_DIR ]]; then
+  mkdir -p "$DS_DST"
+  rsync -a --delete "$DS_SKILL_DIR/" "$DS_DST/"
+fi
 cat > "$DST/run.sh" <<RUN
 #!/bin/zsh
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:\$PATH"
 set -a; source "$DST/config.env"; set +a
 export PRD_REVIEW_DIR="$HOME/Library/Application Support/prd-review-shadow"
+[[ -d "$DS_DST" ]] && export DESIGN_SYSTEM_DIR="$DS_DST"
 case "\${CHAT:-slack}" in
   feishu|lark)
     export FEISHU_APP_ID="\$(security find-generic-password -s prd-review-feishu-app-id -w)"

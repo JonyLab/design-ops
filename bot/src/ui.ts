@@ -1,12 +1,17 @@
 // 消息和表单的样子（和聊天平台无关，见 chat/model.ts）。原则：每条消息一个主按钮、最多 3 个，其余进「⋯」。
-import { actions, btn, ctx, link, md, urlBtn, type Block, type Btn, type Field, type Form, type Opt } from "./chat/model";
+import { actions, btn, bullets, card, ctx, link, md, table, type Block, type Btn, type Field, type Form, type Opt } from "./chat/model";
 import type { DraftEntry, Page, ReqEntry, Request, ReviewEntry } from "./types";
 import { isRisky } from "./review-check";
+import { PM_SLOTS, md as mdDate, nextSlot } from "./notify";
 import { isTest as isTestId, trunc } from "./store";
+import { splitSummary } from "./draft-todo";
+
+/** 第一句话：卡片正文只放结论 */
+const firstSentence = (t: string) => (t.match(/^[^。！？\n]*[。！？]?/)?.[0] ?? t).trim();
 
 export function questionLines(qs: Request["questions"]): string {
   return qs
-    .map((q, i) => `${i + 1}. ${q.question}${q.options?.length ? `（${q.options.join(" / ")}）` : ""}`)
+    .map((q, i) => `${i + 1}. ${q.question}${q.options?.length ? `（${q.options.join(" / ")}）` : ""}${q.suggest ? `\n　　_建议：${q.suggest}_` : ""}`)
     .join("\n");
 }
 
@@ -39,7 +44,9 @@ function pmLine(e: ReviewEntry, req?: ReqEntry): string {
     case "awaiting_designer":
       return `📨 P0 还没发给 ${pm}：点「发给产品」先预览问题，可删改再发`;
     case "sent_to_pm":
-      return `📨 已发给 ${pm} · ${req.sent_at ?? ""}，等答复`;
+      return req.pm_msg
+        ? `📨 已发给 ${pm} · ${req.sent_at ?? ""}，等答复${req.due && req.req.questions.some((q) => q.suggest) ? `；${req.due.slice(5)} 前不回就按建议答案处理` : ""}`
+        : `📨 已排进 ${pm} 的汇总，${nextSlot(PM_SLOTS)} 发出`;
     case "answered":
       return `💬 ${pm} 已答复 · ${req.answered_at ?? ""}，可以「按答复出稿」`;
     case "declined":
@@ -64,40 +71,64 @@ function draftLine(d?: DraftEntry): string {
 
 export function reviewBlocks(e: ReviewEntry, req: ReqEntry | undefined, draft: DraftEntry | undefined, superseded = false): Block[] {
   const r = e.review;
-  const blocks: Block[] = [md(`*${r.title}*\n这是什么：${r.one_liner}\n下一步：${r.next_step}`)];
-  if (e.check_problems?.length) {
-    const how = r.work_item_id.startsWith("test-") ? "测试数据，不退回重审" : "已自动重审过一次";
-    const hint = e.check_problems.some(isRisky) ? "\n发给产品、开始出稿前，先点「预审详情」核对 P0 和页面。" : "";
-    blocks.push(ctx(`⚠️ 质检没过（${how}）：\n${e.check_problems.map((p) => `• ${p}`).join("\n")}${hint}`));
-  }
-  if (r.p0.length)
-    blocks.push(md(`*要产品先定（P0）*\n${r.p0.map((p, i) => `${i + 1}. *${p.short}*：${p.detail}`).join("\n")}`));
+  const c = r.counts ?? {};
   const answered = new Set<string>();
   const states = r.pages.map((p) => pageState(p, answered));
-  const ok = states.filter((s) => s === "ok").length;
-  const blocked = states.filter((s) => s === "blocked").length;
-  const pageInfo = `可出 ${ok} 页${blocked ? `，${blocked} 页等 P0` : ""}`;
-  blocks.push(
-    md(
-      [
-        `排期：${r.schedule}`,
-        `页面：${r.pages_summary ? `${r.pages_summary}；` : ""}${pageInfo}`,
-        r.note && r.note !== "无" ? `注意：${r.note}` : "",
-      ]
+  const ok = states.filter((x) => x === "ok").length;
+  const blocked = states.filter((x) => x === "blocked").length;
+  const s = r.solution;
+  const mark = s?.verdict ? (s.verdict === "最优" ? "🟢" : s.verdict === "方向存疑" ? "🔴" : "🟡") : "";
+  const blocks: Block[] = [
+    card(
+      r.title,
+      [r.prd_type, `可出 ${ok} 页${blocked ? ` · ${blocked} 页等 P0` : ""}`, r.p0.length ? `P0 ${r.p0.length}` : "", s?.verdict ? `${mark} ${s.verdict}` : ""]
         .filter(Boolean)
-        .join("\n"),
+        .join(" · "),
+      `${r.one_liner}${r.next_step ? `\n下一步：${r.next_step}` : ""}`,
+      [
+        ["预审详情", r.links.report_doc],
+        ["产品版", r.links.pm_doc],
+        ["需求", r.links.meegle],
+      ],
     ),
-  );
-  const c = r.counts ?? {};
+  ];
+  if (e.check_problems?.length) {
+    const how = r.work_item_id.startsWith("test-") ? "测试数据，不退回重审" : "已自动重审过一次";
+    const hint = e.check_problems.some(isRisky) ? "，发给产品、开始出稿前先点「预审详情」核对 P0 和页面" : "";
+    blocks.push(md(`⚠️ *质检没过*（${how}）${hint}`), bullets(e.check_problems));
+  }
+  if (s?.verdict)
+    blocks.push(
+      md(
+        [
+          `*方案判断：${mark} ${s.verdict}*`,
+          `真问题：${s.problem}`,
+          `理由：${s.why}`,
+          s.alternative ? `替代解法：${s.alternative}` : "",
+          s.ask_pm ? `想验证可以问产品：${s.ask_pm}` : "",
+          s.offload?.length ? `留给用户的复杂：${s.offload.join("；")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      ),
+    );
+  if (r.p0.length) blocks.push(md("*要产品先定（P0）*"), bullets(r.p0.map((p) => `${p.short}：${p.detail}`), true));
+  if (r.pages.length)
+    blocks.push(
+      table(
+        ["页面", "系统", "出稿方式", "介入", "状态"],
+        r.pages.map((p, i) => [
+          p.name,
+          p.system ?? "",
+          methodLabel(p.method),
+          p.cell.replace(/^设计/, ""),
+          states[i] === "ok" ? "可出" : states[i] === "blocked" ? `等 P0：${(p.blocked_by ?? []).join("、")}` : "不出",
+        ]),
+      ),
+    );
   blocks.push(
     ctx(
-      [
-        r.prd_type,
-        `P1 ${c.p1 ?? 0} · P2 ${c.p2 ?? 0} · 研发待定 ${c.pending_dev ?? 0}`,
-        link(r.links.pm_doc, "产品版"),
-        link(r.links.meegle, "需求"),
-        link(r.links.weekly, "本周汇总"),
-      ]
+      [`排期：${r.schedule}`, r.note && r.note !== "无" ? `注意：${r.note}` : "", `P1 ${c.p1 ?? 0} · P2 ${c.p2 ?? 0} · 研发待定 ${c.pending_dev ?? 0}`, link(r.links.weekly, "本周汇总")]
         .filter(Boolean)
         .join(" · "),
     ),
@@ -116,9 +147,10 @@ export function reviewBlocks(e: ReviewEntry, req: ReqEntry | undefined, draft: D
 
   const wid = r.work_item_id;
   const buttons: Btn[] = [];
-  if (!e.no_design && ok + blocked > 0) buttons.push(btn("draft_start", "开始出稿", wid, true));
-  if (req?.status === "awaiting_designer") buttons.push(btn("send_pm", "发给产品", req.req.id));
-  if (r.links.report_doc) buttons.push(urlBtn("预审详情", r.links.report_doc));
+  // 一页都出不了时不放「开始出稿」：点开只会看到「现在没有能出的页面」。这时主按钮让给「发给产品」
+  const canDraft = !e.no_design && ok > 0;
+  if (canDraft) buttons.push(btn("draft_start", "开始出稿", wid, true));
+  if (req?.status === "awaiting_designer") buttons.push(btn("send_pm", "发给产品", req.req.id, !canDraft));
   const more: [string, string][] = [["重新预审", `force|${wid}`]];
   more.push(e.no_design ? ["撤销「不需要设计」", `undesign|${wid}`] : ["标记不需要设计", `nodesign|${wid}`]);
   more.push(e.muted ? ["恢复提醒", `unmute|${wid}`] : ["不再提醒", `mute|${wid}`]);
@@ -138,6 +170,7 @@ export function sendPmModal(req: Request): Form {
   req.questions.forEach((q, i) => {
     fields.push({ t: "text", id: `q${i}`, optional: true, label: `${i + 1}. ${q.short}`, multiline: true, initial: q.question });
     fields.push({ t: "text", id: `o${i}`, optional: true, label: "选项（一行一个）", multiline: true, initial: q.options?.join("\n") });
+    fields.push({ t: "text", id: `s${i}`, optional: true, label: "建议答案（产品到期不回就按它处理；清空就不设默认）", initial: q.suggest });
   });
   return { id: "send_pm_submit", meta: req.id, title: "发给产品前预览", submit: "发给产品", close: "取消", fields };
 }
@@ -150,9 +183,7 @@ export function draftModal(e: ReviewEntry, answered: Set<string>, meta: { wid: s
   const blocked = rows.filter((x) => x.s === "blocked");
   const skip = rows.filter((x) => x.s === "skip");
   const unlocked = ok.filter((x) => x.p.blocked_by?.length);
-  const fields: Field[] = [
-    { t: "md", text: `*${r.req_name}*\n勾选这次要出的页面。出稿在设计系统仓库的独立分支里跑，不动主分支；出完私信你截图。` },
-  ];
+  const fields: Field[] = [{ t: "md", text: `*${r.req_name}*\n勾选这次要出的页面，出完私信你截图。` }];
   if (unlocked.length) fields.push({ t: "ctx", texts: [`🔓 已按产品答复解锁：${unlocked.map((x) => x.p.name).join("、")}`] });
   if (ok.length) {
     const options: Opt[] = ok.map((x) => ({
@@ -232,23 +263,41 @@ export function draftResultBlocks(d: DraftEntry): Block[] {
     else blocks.push(ctx("已重新排队"));
     return blocks;
   }
-  const pages = (r.pages ?? []).map((p) => `• ${p.url ? `<${p.url}|${p.name}>` : p.name} — ${p.how ?? methodLabel(p.method)}`).join("\n");
   const checks = [r.checks?.lint && `lint ${r.checks.lint}`, r.checks?.design_gates && `设计规范检查 ${r.checks.design_gates}`]
     .filter(Boolean)
     .join(" · ");
+  const pages = r.pages ?? [];
+  const { summary, todo } = splitSummary(r);
+  const lead = firstSentence(summary);
+  const subtitle = j.feedback ? `按意见重出：${trunc(j.feedback, 60)}` : `${pages.length} 页${pages[0] ? ` · ${methodLabel(pages[0].method)}` : ""}`;
   const blocks: Block[] = [
-    md(`*✅ 出稿完成 · ${j.req_name}*${j.feedback ? `（按意见重出：${trunc(j.feedback, 80)}）` : ""}\n${r.summary ?? ""}`),
+    card(`✅ 出稿完成 · ${j.req_name}`, subtitle, lead || undefined, [
+      ["可操作 demo", r.demo_url],
+      ["分享页", r.share_url],
+      ["打开画布", r.canvas_url],
+    ]),
   ];
+  // 结论之外的细节放小字
+  if (summary.length > lead.length + 2) blocks.push(ctx(summary.slice(lead.length).trim()));
+  if (todo.length && d.status !== "redone" && d.status !== "approved") blocks.push(md("🧰 *要你处理*"), bullets(todo.map((t) => trunc(t, 200))));
   if (d.qc_problems?.length && d.status !== "redone")
     blocks.push(
-      ctx(
-        `⚠️ 质检没过（${isTestId(j.work_item_id) ? "测试数据，不退回补出" : "已自动补出过一次"}）：\n${d.qc_problems.map((p) => `• ${p}`).join("\n")}\n快审时留意这几处，缺的可以点「重出」写明要补什么。`,
+      md(`⚠️ *质检没过*（${isTestId(j.work_item_id) ? "测试数据，不退回补出" : "已自动补出过一次"}），快审时留意，缺的点「重出」写明要补什么`),
+      bullets(d.qc_problems),
+    );
+  if (pages.length) blocks.push(table(["页面", "这次怎么出"], pages.map((p) => [p.url ? { text: p.name, url: p.url } : p.name, p.how ?? methodLabel(p.method)])));
+  if (r.ux_check?.length)
+    blocks.push(
+      md(`*体验体检：还有 ${r.ux_check.length} 处没改*`),
+      bullets(
+        r.ux_check
+          .slice(0, 5)
+          .map(
+            (u) =>
+              `${u.principle}${u.where ? ` · ${u.where}` : ""}：${trunc(u.issue, 80)}${u.fix ? ` → ${trunc(u.fix, 60)}` : ""}${u.reason ? `（没改：${trunc(u.reason, 60)}）` : ""}`,
+          ),
       ),
     );
-  if (pages) blocks.push(md(pages));
-  if (r.demo_url) blocks.push(md(`▶ 可操作 demo（按钮能点，示例数据）：<${r.demo_url}|${r.demo_url.replace(/^https?:\/\//, "")}>`));
-  if (r.share_url) blocks.push(md(`🔗 分享页（团队内有链接就能看）：<${r.share_url}|${r.share_url.replace(/^https?:\/\//, "")}>`));
-  if (r.canvas_url) blocks.push(md(`🎨 Claude Design 画布（只有你能看，在里面直接改）：<${r.canvas_url}|打开画布>`));
   const where = r.canvas_url ? "" : [r.branch && `分支 \`${r.branch}\``, r.worktree && `\`${r.worktree}\``].filter(Boolean).join(" · ");
   const foot = [checks, where].filter(Boolean).join(" · ");
   if (foot) blocks.push(ctx(foot));
@@ -257,7 +306,8 @@ export function draftResultBlocks(d: DraftEntry): Block[] {
   if (sr && (d.status === "approved" || d.status === "redone")) {
     const mine = d.status === "approved" ? "approve" : "redo";
     const label = { approve: "快审通过", redo: "重出" };
-    blocks.push(ctx(`🤖 AI 自评：${label[sr.verdict] ?? sr.verdict}${sr.verdict === mine ? "，和你一致" : "，和你不一样"} · ${trunc(sr.reason, 200)}`));
+    if (sr.verdict === mine) blocks.push(ctx(`🤖 AI 自评：${label[sr.verdict] ?? sr.verdict}，和你一致 · ${trunc(sr.reason, 200)}`));
+    else blocks.push(md(`⚠️ *AI 自评和你不一样*：它会点「${label[sr.verdict] ?? sr.verdict}」\n${trunc(sr.reason, 300)}`));
   }
   if (d.status === "approved") {
     blocks.push(ctx(`✅ 快审通过 · ${d.approved_at ?? ""} · 台账阶段改为「${d.stage ?? "待过稿"}」，已记进周报`));
@@ -269,7 +319,9 @@ export function draftResultBlocks(d: DraftEntry): Block[] {
   }
   const buttons: Btn[] = [btn("draft_approve", "快审通过", j.id, true), btn("draft_redo", "重出", j.id)];
   const previewUrl = r.demo_url ?? r.share_url ?? r.preview?.url;
-  buttons.push(previewUrl ? urlBtn("打开预览", previewUrl) : btn("draft_preview", "打开预览", j.id));
+  // 画布稿还没导出分享页（例如只换了设计系统）：直接打开画布，不要落到旧的本机分支说明
+  // 分享页、demo、画布已经是顶部卡片上的按钮；都没有时才在这里放「打开预览」（本机分支稿）
+  if (!previewUrl && !r.canvas_url) buttons.push(btn("draft_preview", "打开预览", j.id));
   const more: [string, string][] = [["快审通过，直接标记已完成", `approve_done|${j.id}`]];
   more.push(["在 Claude 里调设计", `tweak|${j.id}`]);
   if (r.canvas_url) more.push(["画布改完了，重新导出分享页", `reshare|${j.id}`]);
@@ -327,6 +379,18 @@ export function tweakModal(d: DraftEntry): Form {
 /** 产品答复表单里每条预审 P0 下面的选项：勾了就算这条 P0 是误报 */
 export const NA_ANSWER = "PRD 里已经写了 / 这条不需要定";
 
+/** 和 templates/ux-principles.md 的编号、名字一致 */
+export const UX_PRINCIPLES = [
+  "系统能判断的，不留给用户",
+  "此刻没用的，就不出现",
+  "能替人做的，就直接做",
+  "同一件事，处处一样",
+  "按下去有回应，再按能收回",
+  "不打断人手上的事",
+  "常用的好做，会丢东西的难误碰",
+  "界面自己说明自己",
+];
+
 export function redoModal(id: string): Form {
   return {
     id: "redo_submit",
@@ -336,6 +400,14 @@ export function redoModal(id: string): Form {
     close: "取消",
     fields: [
       { t: "text", id: "fb", label: "这一版哪里不对？一句话就行", multiline: true, placeholder: "例如：详情页改成双栏，左边列表右边详情" },
+      {
+        t: "checks",
+        id: "ux",
+        optional: true,
+        label: "违反了哪条体验原则（可多选）",
+        hint: "不选也行",
+        options: UX_PRINCIPLES.map((p, i) => ({ text: `${i + 1} ${p}`, value: String(i + 1) })),
+      },
       {
         t: "checks",
         id: "missed",
@@ -352,10 +424,15 @@ export function answerBlocks(e: ReqEntry, latest = true): Block[] {
   const answers = e.answers ?? [];
   const answered = answers.filter((a) => a.choice || a.note).length;
   const lines = answers
-    .map((a, i) => `${i + 1}. ${a.short}：${[a.choice, a.note].filter(Boolean).join("；") || "（未答）"}`)
+    .map((a, i) => `${i + 1}. ${a.short}：${[a.choice, a.note].filter(Boolean).join("；") || "（未答）"}${a.by_default ? "（到期没回，按建议）" : ""}`)
     .join("\n");
+  const byDefault = e.answered_by === "default";
   const blocks: Block[] = [
-    md(`*💬 ${e.req.pm_name} 答复了 · ${e.req.req_name}*${e.origin === "followup" ? "（补充问题）" : ""}\n已答 ${answered}/${answers.length} 条`),
+    md(
+      byDefault
+        ? `*⏰ ${e.req.pm_name} 到期没回，已按建议答案处理 · ${e.req.req_name}*\n产品之后改答复，会再告诉你`
+        : `*💬 ${e.req.pm_name} 答复了 · ${e.req.req_name}*${e.origin === "followup" ? "（补充问题）" : ""}\n已答 ${answered}/${answers.length} 条`,
+    ),
     md(lines + (e.other ? `\n其他说明：${e.other}` : "")),
     ctx(`${link(e.req.doc_url, "预审详情")} · 下次定时任务会把答复回填到文档${latest ? "" : " · 产品改过答复，以新消息为准"}`),
   ];
@@ -384,7 +461,13 @@ export function pmBlocks(e: ReqEntry, designer: string): Block[] {
   const blocks: Block[] = [
     md(`*${r.title}*`),
     md(questionLines(r.questions)),
-    ctx(`这是设计预审对 PRD 的自动检查，以上几点定下来才能开始出设计稿。有疑问找 <@${designer}>。${link(r.doc_url, "预审详情")}`),
+    ctx(
+      `这是设计预审对 PRD 的自动检查，以上几点定下来才能开始出设计稿。${
+        e.due && r.questions.some((q) => q.suggest) && e.status !== "answered"
+          ? `*${mdDate(e.due)}* 前没回，就按每条的建议答案处理，之后想改随时能改。`
+          : ""
+      }有疑问找 <@${designer}>。${link(r.doc_url, "预审详情")}`,
+    ),
   ];
   const answered = e.status === "answered";
   if (answered) blocks.push(ctx(`已提交答复 · ${e.answered_at}`));
@@ -418,11 +501,20 @@ export function replyModal(e: ReqEntry): Form {
     const p = prev[i];
     if (q.options?.length) {
       const opts: Opt[] = q.options.map((o) => ({ text: o, value: trunc(o, 150) }));
-      const initial = opts.find((o) => o.value === p?.choice)?.value;
+      // 没答过的先选好建议答案：同意就直接提交
+      const initial = opts.find((o) => o.value === (p?.choice ?? (p ? undefined : q.suggest)))?.value;
       fields.push({ t: "radio", id: `q${i}`, optional: true, label: `${i + 1}. ${q.question}`, options: opts, initial });
       fields.push({ t: "text", id: `q${i}_note`, optional: true, label: "补充说明", initial: p?.note });
     } else {
-      fields.push({ t: "text", id: `q${i}`, optional: true, label: `${i + 1}. ${q.question}`, multiline: true, initial: p?.note });
+      fields.push({
+        t: "text",
+        id: `q${i}`,
+        optional: true,
+        label: `${i + 1}. ${q.question}`,
+        multiline: true,
+        initial: p?.note,
+        ...(q.suggest && !p ? { hint: `建议：${q.suggest}` } : {}),
+      });
     }
     // 只给预审提的 P0 加：设计的追问是人问的，不算预审误报
     if (e.origin === "review") {

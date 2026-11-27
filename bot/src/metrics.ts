@@ -6,6 +6,7 @@
 // - 出稿到快审通过：这份稿第一次排队 → 快审通过（含重出的来回）
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { readNotify } from "./notify";
 import { BASE, isTest, loadState, readShadow } from "./store";
 import type { Correction, CorrectionKind, DraftEntry, DraftJob, State } from "./types";
 
@@ -32,7 +33,31 @@ function median(xs: number[]): number | undefined {
 const hours = (ms: number) => (ms < 3600_000 ? `${Math.round(ms / 60_000)} 分钟` : `${(ms / 3600_000).toFixed(1)} 小时`);
 const days = (ms: number) => (ms < DAY ? hours(ms) : `${(ms / DAY).toFixed(1)} 天`);
 
-export type Tile = { label: string; value: string; sub: string; tip: string; warn?: boolean };
+/** 健康 / 需要关注 / 危险；样本太少时不判（none） */
+export type Status = "good" | "watch" | "bad" | "none";
+export type Tile = {
+  label: string;
+  value: string;
+  sub: string;
+  tip: string;
+  /** 不写等于 none：不判，灰色 */
+  status?: Status;
+  /** 判定门槛，一句话，鼠标停上去看 */
+  rule?: string;
+  /** 旧字段：等同 status = "watch" */
+  warn?: boolean;
+};
+/** 越高越好：≥ good 健康，< bad 危险，中间需要关注 */
+const higher = (x: number | undefined, good: number, bad: number, enough = true): Status =>
+  x === undefined || !enough ? "none" : x >= good ? "good" : x < bad ? "bad" : "watch";
+/** 越低越好：≤ good 健康，> bad 危险 */
+const lower = (x: number | undefined, good: number, bad: number, enough = true): Status =>
+  x === undefined || !enough ? "none" : x <= good ? "good" : x > bad ? "bad" : "watch";
+const RANK: Record<Status, number> = { none: 0, good: 1, watch: 2, bad: 3 };
+/** 几个判定取最差的 */
+const worst = (...xs: Status[]): Status => xs.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), "none" as Status);
+/** 最少要几个样本才判颜色 */
+const MIN_N = 3;
 export type Metrics = { tiles: Tile[]; week: { label: string; n: number }[]; since?: string; note?: string };
 
 const designerRedo = (j: DraftJob) => !!j.redo_of && j.attempt === 1 && !j.qc_fix && !!j.feedback;
@@ -58,8 +83,10 @@ export function computeMetrics(showTest = false, s: State = loadState()): Metric
   tiles.push({
     label: "快审一次通过",
     value: chains.length ? `${Math.round((firstPass / chains.length) * 100)}%` : "—",
-    sub: chains.length ? `${chains.length} 份稿里 ${firstPass} 份没重出就过了；平均每份重出 ${(redos / chains.length).toFixed(1)} 次` : "还没有快审通过的稿子",
+    sub: chains.length ? `${firstPass}/${chains.length} 份一次过 · 平均重出 ${(redos / chains.length).toFixed(1)} 次` : "还没有数据",
     tip: "快审通过的稿子里，没被你点过「重出」的比例。质检自动补出、出稿失败重试不算重出。看的是 AI 出稿的命中率",
+    status: higher(chains.length ? firstPass / chains.length : undefined, 0.7, 0.4, chains.length >= MIN_N),
+    rule: "≥70% 健康，40%～70% 关注，<40% 危险",
   });
 
   const lead = chains
@@ -69,8 +96,10 @@ export function computeMetrics(showTest = false, s: State = loadState()): Metric
   tiles.push({
     label: "开始出稿到快审通过",
     value: ml !== undefined ? days(ml) : "—",
-    sub: lead.length ? `中位数 · ${lead.length} 份稿，含重出的来回` : "还没有快审通过的稿子",
-    tip: "从点「开始出稿」排队，到点「快审通过」，中间重出几次都算在里面",
+    sub: lead.length ? `${lead.length} 份稿` : "还没有数据",
+    tip: "中位数。从点「开始出稿」排队到点「快审通过」，中间重出几次都算在里面",
+    status: lower(ml !== undefined ? ml / DAY : undefined, 2, 4, lead.length >= MIN_N),
+    rule: "≤2 天健康，2～4 天关注，>4 天危险",
   });
 
   const runs = Object.values(drafts)
@@ -81,8 +110,10 @@ export function computeMetrics(showTest = false, s: State = loadState()): Metric
   tiles.push({
     label: "AI 出稿用时",
     value: mr !== undefined ? hours(mr) : "—",
-    sub: runs.length ? `中位数 · ${runs.length} 次出稿（含排队等出稿助手领取）` : "还没有出完的稿子",
-    tip: "出稿任务排队到结果回来。出稿助手每 10 分钟领一次，排队时间也算在里面",
+    sub: runs.length ? `${runs.length} 次出稿` : "还没有数据",
+    tip: "中位数。出稿任务排队到结果回来，含等出稿助手领取（每 10 分钟一次）",
+    status: lower(mr !== undefined ? mr / 3600_000 : undefined, 1, 3, runs.length >= MIN_N),
+    rule: "≤1 小时健康，1～3 小时关注，>3 小时危险",
   });
 
   const reqs = Object.values(s.requests).filter((r) => keep(r.req.work_item_id ?? "") && r.sent_at);
@@ -96,19 +127,26 @@ export function computeMetrics(showTest = false, s: State = loadState()): Metric
   tiles.push({
     label: "产品回复 P0",
     value: ma !== undefined ? days(ma) : "—",
-    sub: [answered.length ? `中位数 · ${answered.length} 次答复` : "还没有答复", waiting.length ? `现在 ${waiting.length} 条在等，最久 ${days(longest)}` : "现在没有在等的"].join("；"),
-    tip: "从机器人私信产品，到产品在表单里提交答复。等超过 2 天标黄",
-    warn: longest > 2 * DAY,
+    sub: [answered.length ? `${answered.length} 次答复` : "", waiting.length ? `${waiting.length} 条在等，最久 ${days(longest)}` : ""].filter(Boolean).join(" · ") || "还没有数据",
+    tip: "中位数。从机器人私信产品到产品提交答复",
+    status: worst(
+      lower(ma !== undefined ? ma / DAY : undefined, 1, 2, answered.length >= MIN_N),
+      waiting.length ? lower(longest / DAY, 2, 4) : "none",
+    ),
+    rule: "答复中位数 ≤1 天健康、>2 天危险；有人等超过 2 天至少关注，超过 4 天危险",
   });
 
   const events = readEvents().filter((e) => (ts(e.at) ?? 0) >= from && keep(String(e.work_item_id ?? "")));
   const rc = events.filter((e) => e.type === "review_check_failed").length;
   const dc = events.filter((e) => e.type === "draft_check_failed").length;
+  const checked = Object.values(s.reviews ?? {}).filter((e) => keep(e.review.work_item_id) && (ts(e.review.reviewed_at) ?? 0) >= from).length + runs.length;
   tiles.push({
     label: "质检拦下",
     value: String(rc + dc),
-    sub: `预审 ${rc} 次 · 出稿 ${dc} 次，都已自动退回重做`,
+    sub: `预审 ${rc} · 出稿 ${dc}`,
     tip: "私信你之前被机器质检拦下、自动退回重做的次数。持续偏高说明预审规则或出稿助手哪里该改",
+    status: lower(checked ? (rc + dc) / checked : undefined, 0.1, 0.25, checked >= 5),
+    rule: "占预审和出稿总数 ≤10% 健康，10%～25% 关注，>25% 危险",
   });
 
   // 本周（周一 00:00 北京时间起）
@@ -133,7 +171,7 @@ export function computeMetrics(showTest = false, s: State = loadState()): Metric
     tiles,
     week,
     since,
-    note: sample < 10 ? "数据还少，先看个大概；攒满几周后再看趋势。" : undefined,
+    note: undefined,
   };
 }
 
@@ -158,31 +196,39 @@ export function computeAccuracy(showTest = false, s: State = loadState()): Accur
     reqs.filter((r) => (ts(r.sent_at) ?? 0) >= a && (ts(r.sent_at) ?? 0) < b).reduce((x, r) => x + (r.proposed ?? r.req.questions.length), 0);
   const proposed = proposedIn(from, Infinity);
   const fp = n(["p0_removed", "p0_not_needed"]);
+  const reviewsIn = Object.values(s.reviews ?? {}).filter((e) => keep(e.review.work_item_id) && (ts(e.review.reviewed_at) ?? 0) >= from).length;
   const tiles: Tile[] = [
     {
       label: "P0 采纳率",
       value: proposed ? `${Math.round(((proposed - Math.min(fp, proposed)) / proposed) * 100)}%` : "—",
-      sub: proposed ? `发给产品的 ${proposed} 条 P0 里，你删掉 ${n(["p0_removed"])} 条、产品说已写或不用定 ${n(["p0_not_needed"])} 条` : "近 30 天还没发过产品",
+      sub: proposed ? `${proposed} 条里：你删 ${n(["p0_removed"])} · 产品说已写 ${n(["p0_not_needed"])}` : "还没有数据",
       tip: "预审提的 P0 里，你没删、产品也没说「PRD 已写 / 不需要定」的比例。低说明预审爱多问",
+      status: higher(proposed ? (proposed - Math.min(fp, proposed)) / proposed : undefined, 0.8, 0.6, proposed >= 5),
+      rule: "≥80% 健康，60%～80% 关注，<60% 危险",
     },
     {
       label: "P0 被改写",
       value: String(n(["p0_rewritten"])),
-      sub: "发给产品前你大改过说法的条数（改错别字、标点不算）",
+      sub: proposed ? `共发出 ${proposed} 条` : "还没有数据",
       tip: "问题本身该问，但预审的说法产品看不懂或问偏了",
+      status: lower(proposed ? n(["p0_rewritten"]) / proposed : undefined, 0.15, 0.3, proposed >= 5),
+      rule: "占发出 P0 的 ≤15% 健康，15%～30% 关注，>30% 危险",
     },
     {
       label: "分流判错",
       value: String(n(["page_upgraded", "no_design"])),
-      sub: `「不介入」页你也要出 ${n(["page_upgraded"])} 次 · 整条不需要设计 ${n(["no_design"])} 次`,
+      sub: `判轻 ${n(["page_upgraded"])} · 判重 ${n(["no_design"])}`,
       tip: "预审判轻了（不介入的页你要出）或判重了（整条需求其实不用设计）",
+      status: lower(reviewsIn ? n(["page_upgraded", "no_design"]) / reviewsIn : undefined, 0.1, 0.25, reviewsIn >= 5),
+      rule: "占预审条数 ≤10% 健康，10%～25% 关注，>25% 危险",
     },
     {
       label: "漏判",
       value: String(n(["missed"])),
-      sub: "重出时你勾了「PRD 没说清、预审也没问出来」",
+      sub: reviewsIn ? `${reviewsIn} 条预审` : "还没有数据",
       tip: "预审该问没问、出稿后才暴露的问题。比误报更伤，优先复盘",
-      warn: n(["missed"]) > 0,
+      status: reviewsIn ? lower(n(["missed"]), 0, 1) : "none",
+      rule: "0 次健康，1 次关注，2 次及以上危险",
     },
   ];
 
@@ -247,9 +293,10 @@ export function computeTargets(showTest = false, s: State = loadState()): Tile[]
     {
       label: "预审比研发开工早",
       value: ml !== undefined ? `${ml.toFixed(1)} 天` : "—",
-      sub: leads.length ? `中位数 · ${leads.length} 条有开工日期的需求${late ? `，${late} 条研发开工后才进设计` : ""}` : "还没有带研发开工日期的需求",
+      sub: leads.length ? `${leads.length} 条${late ? ` · ${late} 条开工后才进设计` : ""}` : "还没有数据",
       tip: "第一次预审到研发开工（Meegle 排期）之间有几天。越早，P0 越有时间定下来；负数说明设计介入晚了",
-      warn: late > 0,
+      status: worst(higher(ml, 5, 2, leads.length >= MIN_N), late > 0 ? "watch" : "none"),
+      rule: "中位数 ≥5 天健康，2～5 天关注，<2 天危险；有需求研发开工后才进设计至少关注",
     },
   ];
 
@@ -267,9 +314,10 @@ export function computeTargets(showTest = false, s: State = loadState()): Tile[]
   tiles.push({
     label: "P0 赶在开工前定下",
     value: done ? `${Math.round((inTime / done) * 100)}%` : "—",
-    sub: done || pending ? `${inTime} 条赶上 · ${missed} 条没赶上 · ${pending} 条还在等，开工日没到` : "还没有问过产品、带开工日期的需求",
+    sub: done || pending ? `赶上 ${inTime} · 没赶上 ${missed} · 未到开工 ${pending}` : "还没有数据",
     tip: "问过产品 P0 的需求里，产品在研发开工当天或之前答复的比例。没赶上的，研发是带着没定的问题开工的",
-    warn: missed > 0,
+    status: higher(done ? inTime / done : undefined, 0.8, 0.6, done >= MIN_N),
+    rule: "≥80% 健康，60%～80% 关注，<60% 危险",
   });
 
   // 3) 进入设计到过稿通过
@@ -286,10 +334,70 @@ export function computeTargets(showTest = false, s: State = loadState()): Tile[]
   tiles.push({
     label: "进入设计到过稿",
     value: mc !== undefined ? days(mc) : "—",
-    sub: cycle.length ? `中位数 · ${cycle.length} 条已过稿` : "还没有过稿通过的需求",
+    sub: cycle.length ? `${cycle.length} 条已过稿` : "还没有数据",
     tip: "第一次预审到过稿通过（看板点的，或 Meegle「UI/UX 设计」节点走完），整条设计周期",
+    status: lower(mc !== undefined ? mc / DAY : undefined, 10, 20, cycle.length >= MIN_N),
+    rule: "≤10 天健康，10～20 天关注，>20 天危险",
   });
   return tiles;
+}
+
+// ---- 注意力：发给每个人多少条、几条是打断、产品那边积压多少（notify.ts 记的账） ----
+export type Attention = {
+  tiles: Tile[];
+  pms: { name: string; msgs: number; interrupts: number; open: number; oldest?: string; median?: string; defaulted: number }[];
+  since?: string;
+};
+export function computeAttention(showTest = false, s: State = loadState()): Attention {
+  const now = Date.now();
+  const from = now - 7 * DAY;
+  const keep = (wid?: string) => showTest || !wid || !isTest(wid);
+  const log = readNotify().filter((x) => (ts(x.at) ?? 0) >= from && keep(x.wid));
+  const mine = log.filter((x) => x.role === "designer");
+  const workdays = Math.max(1, [...Array(7)].map((_, k) => new Date(now - k * DAY + 8 * 3600_000).getUTCDay()).filter((d) => d !== 0 && d !== 6).length);
+  const interrupts = mine.filter((x) => x.tier === "now").length;
+  const digests = mine.filter((x) => x.tier === "digest");
+  const batched = digests.reduce((n, x) => n + (x.n ?? 0), 0);
+  const tiles: Tile[] = [
+    {
+      label: "你每天收到",
+      value: mine.length ? `${((interrupts + digests.length) / workdays).toFixed(1)} 条` : "—",
+      sub: mine.length ? `打断 ${interrupts} · 汇总 ${digests.length}` : "还没有数据",
+      tip: "机器人私信你的条数（按工作日平均）。汇总按一条算，回复里挂的卡片不算。急的需求才马上打断你",
+      status: mine.length ? worst(lower((interrupts + digests.length) / workdays, 8, 15), interrupts / workdays > 5 ? "watch" : "good") : "none",
+      rule: "每天 ≤8 条健康，8～15 条关注，>15 条危险；每天被打断超过 5 次至少关注",
+    },
+    {
+      label: "合并掉的消息",
+      value: batched ? String(Math.max(0, batched - digests.length)) : "—",
+      sub: "近 7 天",
+      tip: "改版前每件事都是一条私信；现在不急的事合进 10:00、16:00 两条汇总",
+    },
+  ];
+  const reqs = Object.values(s.requests).filter((r) => keep(r.req.work_item_id) && (showTest || !isTest(r.req.id)));
+  const names = [...new Set(reqs.map((r) => r.req.pm_name))];
+  const pms = names
+    .map((name) => {
+      const rs = reqs.filter((r) => r.req.pm_name === name);
+      const sent = log.filter((x) => x.role === "pm" && x.to === name);
+      const waiting = rs.filter((r) => r.status === "sent_to_pm" && r.pm_msg);
+      const oldestMs = waiting.length ? Math.max(...waiting.map((r) => now - (ts(r.sent_at) ?? now))) : 0;
+      const rt = rs.filter((r) => r.answered_by && r.answered_by !== "default" && (ts(r.answered_at) ?? 0) >= now - WINDOW_DAYS * DAY).map((r) => (ts(r.answered_at) ?? 0) - (ts(r.sent_at) ?? 0)).filter((x) => x > 0);
+      const m = median(rt);
+      return {
+        name,
+        msgs: sent.length,
+        interrupts: sent.filter((x) => x.tier === "now").length,
+        open: waiting.reduce((n, r) => n + r.req.questions.length, 0),
+        oldest: oldestMs ? days(oldestMs) : undefined,
+        median: m !== undefined ? days(m) : undefined,
+        defaulted: rs.filter((r) => r.answered_by === "default" && (ts(r.answered_at) ?? 0) >= now - WINDOW_DAYS * DAY).length,
+      };
+    })
+    .filter((p) => p.msgs || p.open || p.median || p.defaulted)
+    .sort((a, b) => b.open - a.open);
+  const first = readNotify()[0]?.at;
+  return { tiles, pms, since: first ? new Date((ts(first) ?? 0) + 8 * 3600_000).toISOString().slice(5, 10) : undefined };
 }
 
 function readEvents(): { at?: string; type?: string; work_item_id?: string }[] {

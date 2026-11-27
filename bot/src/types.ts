@@ -1,6 +1,13 @@
 // 机器人用到的数据结构。文件格式（outbox、draft-jobs、draft-results）以这里为准，bot/README.md 有说明。
+import type { Block } from "./chat/model";
 
-export type Question = { short: string; question: string; options?: string[] };
+export type Question = {
+  short: string;
+  question: string;
+  options?: string[];
+  /** 建议答案：预审倾向的结论，出稿会先按它出；到期不回就按它处理 */
+  suggest?: string;
+};
 
 /** 发给产品的一组问题（预审 P0、或设计追问的补充问题） */
 export type Request = {
@@ -21,6 +28,8 @@ export type Answer = {
   note?: string;
   /** 产品勾了「PRD 里已经写了 / 这条不需要定」：这条 P0 是误报 */
   na?: boolean;
+  /** 到期没回，按建议答案处理的 */
+  by_default?: boolean;
 };
 
 export type CorrectionKind = "p0_removed" | "p0_rewritten" | "p0_not_needed" | "page_upgraded" | "no_design" | "missed";
@@ -72,6 +81,12 @@ export type ReqEntry = {
   sent_at?: string;
   /** 预审原来提了几条 P0（你在发给产品前删改之前），算 P0 采纳率用 */
   proposed?: number;
+  /** 你点了发给产品、排进这位产品的汇总、还没发出的时间 */
+  queued_at?: string;
+  /** 不回就按建议答案处理的日期（YYYY-MM-DD，北京时间，含当天） */
+  due?: string;
+  /** 谁提交的答复（Slack 用户 id）；到期按建议处理时为 "default" */
+  answered_by?: string;
   answers?: Answer[];
   other?: string;
   answered_at?: string;
@@ -109,6 +124,8 @@ export type Review = {
   p0: P0[];
   pages: Page[];
   counts?: { p1?: number; p2?: number; pending_dev?: number };
+  /** 第一性原理判断：PRD 方案是不是解决问题的最好办法。只给设计师看，不发产品 */
+  solution?: { verdict: string; problem: string; why: string; alternative?: string; ask_pm?: string; offload?: string[] } | null;
   links: { report_doc?: string; pm_doc?: string; meegle?: string; prd?: string; weekly?: string };
   report_path: string;
   reviewed_at: string;
@@ -156,6 +173,10 @@ export type DraftJob = {
   canvas_url?: string;
   /** 机器质检退回：上一版缺的东西。出稿助手只补齐这些，不改已有设计 */
   qc_fix?: string[];
+  /** 设计系统发了新版：只把画布里的设计系统换成这个版本、修好因此坏掉的屏，不改设计 */
+  ds_upgrade?: { ds_url: string; ds_title?: string; version: string };
+  /** 不发布到 分享平台（说明页和 demo 等设计师确认后再点「重新导出分享页」） */
+  no_publish?: boolean;
   branch: string;
   worktree: string;
   created_at: string;
@@ -175,7 +196,7 @@ export type DraftResult = {
   screenshots?: string[];
   checks?: { lint?: string; design_gates?: string };
   preview?: { url?: string; steps?: string };
-  /** 传到分享平台的分享页（截图 + 说明，公司内可看），重出时更新同一个地址 */
+  /** 传到分享平台的分享页（截图 + 说明，团队内可看），重出时更新同一个地址 */
   share_url?: string;
   /** 传到分享平台的可操作 demo（/frame 地址） */
   demo_url?: string;
@@ -183,8 +204,12 @@ export type DraftResult = {
   canvas_url?: string;
   error?: string;
   finished_at?: string;
+  /** 要设计师动手处理的事（demo 没传上、临时文件没还原等），和设计内容分开写；卡片和私信单独标出 */
+  owner_todo?: string[];
   /** 出稿助手的自评：如果它是设计，会点「快审通过」还是「重出」。只用来算一致率，不影响流程 */
   self_review?: { verdict: "approve" | "redo"; reason: string };
+  /** 独立顾问按体验原则体检后、出稿助手没改的违反（templates/ux-principles.md） */
+  ux_check?: { principle: string; screen?: string; where?: string; issue: string; fix?: string; reason?: string }[];
 };
 export type DraftStatus = "queued" | "running" | "done" | "failed" | "approved" | "redone" | "cancelled";
 export type DraftEntry = {
@@ -242,7 +267,69 @@ export type State = {
   review_checks?: Record<string, { review_id: string; problems: string[]; at: string }>;
   /** 对预审结论的纠正记录（corrections.ts） */
   corrections?: Correction[];
+  /** 等汇总发给你的消息（notify.ts） */
+  digest_queue?: DigestItem[];
+  /** 等汇总发给产品的请求：产品 Slack id → 请求 id */
+  pm_queue?: Record<string, string[]>;
+  /** 汇总上次发到哪个时段，例如 "2026-11-20 10:00"，避免重复发 */
+  digest_slots?: Record<string, string>;
   decisions?: Decision[];
+  /** 设计系统待优化：每周一定时任务整理（outbox/ds_backlog-*.json），你在 Slack 过目后提进 Meegle 个人需求 */
+  ds_backlog?: { batches: Record<string, DsBatch>; items: Record<string, DsItem> };
+};
+
+/** 一条设计系统待优化项（定时任务整理出来的） */
+export type DsGap = {
+  /** 稳定的英文短名，同一个问题每周都用同一个，用来去重 */
+  id: string;
+  title: string;
+  kind: "缺组件" | "缺写法" | "不一致" | "不合理";
+  /** 问题和建议怎么改，两三句 */
+  detail: string;
+  /** 在哪些需求、哪里出现过 */
+  evidence: { source: "canvas" | "ux_check" | "tog" | "audit"; wid?: string; req?: string; text: string }[];
+  priority: "P1" | "P2";
+};
+export type DsBatch = {
+  id: string;
+  at: string;
+  items: DsGap[];
+  /** 已经提过的条目这周又出现在新需求里：在原单下追加评论 */
+  also?: { id: string; evidence: DsGap["evidence"] }[];
+  msg?: MsgRef;
+  status: "pending" | "sent" | "skipped";
+};
+export type DsItem = {
+  id: string;
+  title: string;
+  kind: DsGap["kind"];
+  detail: string;
+  priority: DsGap["priority"];
+  /** 出现在几个需求里 */
+  hits: number;
+  batch: string;
+  /** queued 建单中 / filed 已建 / failed 没建上 / dropped 你在过目时删掉的（以后不再提） */
+  status: "queued" | "filed" | "failed" | "dropped";
+  op_id?: string;
+  meegle_id?: string;
+  meegle_error?: string;
+  at: string;
+  filed_at?: string;
+  /** Meegle 上的当前节点（刷新时同步）：Ongoing / Finished */
+  meegle_node?: string;
+  meegle_node_at?: string;
+};
+
+/** 进汇总的一件事。review / draft_result / answer / error 汇总时按最新状态重画卡片，其余带固定内容 */
+export type DigestItem = {
+  kind: "review" | "draft_result" | "answer" | "error" | "meegle" | "sched" | "pass" | "legacy" | "pm_default";
+  key: string;
+  wid?: string;
+  /** 汇总消息里的一行 */
+  line: string;
+  text?: string;
+  blocks?: Block[];
+  at: string;
 };
 
 export type Postpone = {
@@ -272,6 +359,8 @@ export type MeegleOp = {
   handoff?: { role_key: string; node: string; from_email: string; to_email: string };
   /** 过稿通过：把这个节点点完成（有没填的必填项就不点） */
   finish_node?: { node: string };
+  /** 新建一条个人需求（设计系统待优化）；有它时 work_item_id 为空，建好后评论发在新单上 */
+  create?: { name: string; description: string; priority: "P1" | "P2" };
   created_at: string;
 };
-export type MeegleOpResult = { id: string; status: "ok" | "error"; comment?: "ok" | string; schedule?: "ok" | string; handoff?: "ok" | string; finish_node?: "ok" | string; error?: string; finished_at?: string };
+export type MeegleOpResult = { id: string; status: "ok" | "error"; comment?: "ok" | string; schedule?: "ok" | string; handoff?: "ok" | string; finish_node?: "ok" | string; create?: "ok" | string; created_id?: string; error?: string; finished_at?: string };

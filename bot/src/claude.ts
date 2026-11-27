@@ -60,7 +60,7 @@ export function syncArgs(prompt: string): string[] {
   ]);
 }
 
-/** 回写：只有回写规则里列的五六个 Meegle 工具，文件只能动 meegle-ops/ */
+/** 回写：只有回写规则里列的几个 Meegle 工具，文件只能动 meegle-ops/ */
 export function writebackArgs(prompt: string): string[] {
   return locked(prompt, [
     "ToolSearch",
@@ -73,6 +73,11 @@ export function writebackArgs(prompt: string): string[] {
     "mcp__meegle__add_comment",
     "mcp__meegle__get_transition_required",
     "mcp__meegle__transition_node",
+    // 设计系统待优化：查重、找下个迭代、建个人需求（字段由回写规则限定）
+    "mcp__meegle__search_by_mql",
+    "mcp__meegle__create_workitem",
+  // 公开版：建单前查这个模板有哪些必填字段（各空间配置不同）
+  "mcp__meegle__get_workitem_field_meta",
     ...writeUnder("meegle-ops"),
     "Bash(ls *)",
     "Bash(stat *)",

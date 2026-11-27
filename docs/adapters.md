@@ -12,12 +12,14 @@
 
 代码在 `bot/src/chat/`。
 
-1. 读 `model.ts`：消息是几种块（正文、灰字、一行按钮 + 「⋯」），表单是几种字段（文本、多选、单选、说明）。`ui.ts` 里所有消息和表单都只用这些。
+1. 读 `model.ts`：消息是几种块（正文、灰字、一行按钮 + 「⋯」、顶部卡片、表格、列表），表单是几种字段（文本、多选、单选、说明）。`ui.ts`、`agent-chat.ts`、`ds-backlog.ts` 里所有消息和表单都只用这些。卡片、表格、列表平台没有对应零件时，用 `blockText` 写成文字（飞书就是这样做的）。
 2. 新建一个文件（比如 `dingtalk.ts`），导出 `createXxx(): Messenger`，实现接口里的方法：
    - `post` / `update`：把块画成平台的卡片。按钮要带上操作名和 value，点了以后能找回来。
    - `openForm` / `onSubmit`：平台有弹框就用弹框；没有就像飞书那样发一张表单卡片。
    - `onAction`：平台的按钮回调进来后，找到注册的处理函数，传 `{ action, value, user, ref }`。平台要求几秒内回应的，先回应再在后台处理。
-   - `userByEmail`、`dm`、`reply`、`sendText`、`uploadImages`、`permalink`。
+   - `post`、`uploadImages` 可以带 `thread`：挂在某条消息下面（汇总消息下的每件事、出稿结果下的截图）。平台没有消息串就用引用回复。
+   - `onMessage`、`setStatus`：有人私信机器人时把文字交给 Tog（只收真人发的文字，不收机器人自己的）；`setStatus` 是「正在查…」这类状态，平台不支持就什么都不做。
+   - `userByEmail`、`userEmail`、`dm`、`reply`、`sendText`、`uploadImages`、`permalink`。
 3. 在 `chat/index.ts` 里加一行，让 `CHAT=dingtalk` 选到它。
 4. `run.sh` 和 `scripts/deploy-bot.sh` 里按 `CHAT` 加上取凭证的分支（凭证放钥匙串）。
 5. 可以参考 `feishu.ts`，它是「没有弹框」的平台怎么做的例子。

@@ -1,18 +1,40 @@
 {
   "display_information": {
-    "name": "设计助手",
-    "description": "设计助手（Design Desk）：预审 PRD、把要先定的问题发给产品并收答复、AI 出稿和快审、排期提醒",
-    "background_color": "#2c2d30"
+    "name": "Tog",
+    "description": "Tog 是设计师的设计助手：预审 PRD、向产品确认问题、AI 出稿，也能直接问它交互和设计规范的问题。",
+    "background_color": "#2c2d30",
+    "long_description": "Tog 是 UX 设计师的设计助手，负责需求从 PRD 到设计稿的这一段。\n\n有设计问题，可以私信 Tog（或从 Slack 顶栏打开）直接问：\n· 某个交互该怎么做\n· 设计系统里有没有现成的组件或做法\n· 某个需求的设计稿到哪一步了\n· 某个做法算不算新模式\n\nTog 会对照需求材料、预审报告和设计系统作答，结论先给。需要做设计决策的转给设计师，产品口径的问题转给产品确认，不替人拍板。\n\nTog 还会做这些事：\n· 预审新 PRD，找出开工前要先定的问题\n· 经设计师确认后，把问题发给产品并收集答复\n· 用设计系统出 AI 初稿，交设计师快审\n· 提醒临近开工还没定稿的需求"
   },
   "features": {
     "app_home": {
       "home_tab_enabled": false,
       "messages_tab_enabled": true,
-      "messages_tab_read_only_enabled": true
+      "messages_tab_read_only_enabled": false
     },
     "bot_user": {
-      "display_name": "设计助手",
+      "display_name": "Tog",
       "always_online": true
+    },
+    "assistant_view": {
+      "assistant_description": "问交互、界面、设计规范相关的问题都可以。它会对照需求材料、预审报告和设计系统作答，结论先给。能直接答的马上回；需要设计决策的交给设计师，产品口径的转给产品确认。",
+      "suggested_prompts": [
+        {
+          "title": "这个交互怎么做",
+          "message": "我想问一个交互该怎么做。"
+        },
+        {
+          "title": "设计系统有没有现成的",
+          "message": "我想确认设计系统里有没有现成的组件或做法可以用。"
+        },
+        {
+          "title": "稿子到哪一步了",
+          "message": "我想看一下我负责的需求，设计稿现在到哪一步了。"
+        },
+        {
+          "title": "这算不算新模式",
+          "message": "我想确认一个做法算不算设计系统里没有的新模式。"
+        }
+      ]
     }
   },
   "oauth_config": {
@@ -22,7 +44,9 @@
         "im:write",
         "users:read",
         "users:read.email",
-        "files:write"
+        "files:write",
+        "assistant:write",
+        "im:history"
       ]
     }
   },
@@ -32,6 +56,12 @@
     },
     "org_deploy_enabled": false,
     "socket_mode_enabled": true,
-    "token_rotation_enabled": false
+    "token_rotation_enabled": false,
+    "event_subscriptions": {
+      "bot_events": [
+        "assistant_thread_started",
+        "message.im"
+      ]
+    }
   }
 }

@@ -33,23 +33,27 @@ prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + �
                  ──▶ 截图和分享链接私信设计师 ──▶ [快审通过] / [重出]
 ```
 
+设计系统待优化（每周一，定时任务 `ds-backlog-weekly`）：从出稿画布的「缺口」、体验体检里「设计系统不支持」的问题、Tog 答问、设计系统自查里整理最多 5 条 ──▶ Tog 私信清单 ──▶ [提进 Meegle] 预览可改可去掉 ──▶ 建成 Meegle 需求 ──▶ 看板「设计系统待优化」跟进；提过的问题在新需求里又出现，在原单下追加评论。
+
 几条刻意的设计：
 
 - **发给产品必须经过设计师确认**，机器人不会自己发。
 - 每条消息一个主按钮、最多 3 个，其余收进「⋯」。
 - PRD 小改先用便宜的模型判断影不影响设计，不影响就不重审、不打扰人。
 - 定时任务和机器人之间只靠本地文件夹里的 JSON 文件传消息（先写 `.tmp` 再改名），互不依赖。
+- 研发、产品可以直接私信 Tog 问设计问题：设计 agent 按「自己答 / 先答后报 / 交给设计师」三档回答，设计师答过的问题存进知识库，下次同类问题照答。
 
 ## 目录
 
 | 路径 | 是什么 |
 | --- | --- |
 | `skills/prd-review/` | 通用版预审规则（检查清单、分档、输出模板）。放进你设计系统仓库的 `.claude/skills/` 下用，按团队情况改 |
-| `scheduled-task/` | 两个 Claude 定时任务的提示词：`prd-review-shadow`（预审）、`ai-draft-runner`（AI 出稿） |
+| `scheduled-task/` | Claude 定时任务的提示词：`prd-review-shadow`（预审）、`ai-draft-runner`（AI 出稿）、`ds-backlog-weekly`（设计系统待优化周整理） |
 | `bot/` | 「设计助手」机器人（Slack 或飞书，都用长连接，不需要公网地址）和本机看板，见 `bot/README.md` |
 | `docs/` | `feishu-setup.md`（用飞书当聊天平台）、`adapters.md`（接钉钉、企业微信、Notion、Jira 等） |
-| `templates/` | 产品版文档、技术方案型文档、周报的样例（飞书文档 XML，内容是虚构的） |
+| `templates/` | 产品版文档、技术方案型文档、周报的样例（飞书文档 XML，内容是虚构的）；`ux-principles.md` 是体验原则（复杂留给系统），预审、出稿、快审前体检都读它 |
 | `scripts/` | 部署、备份、PRD 文本快照与比较、画布导出等维护脚本 |
+| `bot/src/design-agent.ts`、`bot/prompts/design-agent.md` | 设计 agent（Tog 答问）：给需求编号和问题，查这条需求的材料、预审报告和设计系统，按三档回答。命令行 `cd bot && bun src/design-agent.ts <编号> "<问题>" [--as 研发]`；考题 `python3 scripts/agent-eval.py`（`evals/design-agent/`） |
 | `evals/prd-review/` | 预审规则的固定考题：改了 prd-review 后跑 `scripts/prd-eval.py run`，和标准答案比分档、分流、P0。附一道虚构的示例题 |
 | `操作说明.md` | 设计师日常怎么用看板和机器人 |
 
@@ -108,8 +112,15 @@ prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + �
 | `state.json` | 每条需求的预审状态、P0、文档链接；`force_all` / 单条 `force_review` 用来强制重审 |
 | `reports/` | 每次预审的完整报告（markdown） |
 | `outbox/`、`replies/`、`bot-state.json`、`events.jsonl` | 机器人的消息队列、产品答复、机器人状态、周报事件 |
-| `draft-jobs/`、`draft-results/` | 出稿任务和结果、截图 |
+| `draft-jobs/`、`draft-results/` | 出稿任务和结果、截图、画布导出包 |
+| `outbox/ds_backlog-<周>.json`、`ds-audit.json` | 设计系统待优化周清单（机器人收走后私信你）、设计系统自查轮到哪个章节 |
+| `agent-qa.jsonl`、`agent-feedback.jsonl`、`agent-knowledge.jsonl` | Tog 答问记录、好评差评和设计师的判定、知识库（设计师亲自答过的问题） |
 | `run.lock` | 防止两次运行同时进行；手动改 `state.json` 前先确认它不在 |
+
+几个常用的查询：
+
+- 远期需求：设计开始在 10 个工作日以后（或点过「往后排」）的，首次预审照做，之后 PRD 再改不重审、不私信，看板标「远期 · M.DD 重审」，到设计开始前 5 个工作日自动重审一次。判断用 `python3 scripts/far.py <需求编号>`（`--all` 看全部）。
+- 查一条需求的来龙去脉：`cd bot && bun src/why.ts <需求编号或名字片段>`。先说现在卡在哪、等谁、定时任务还会不会再看它，再按时间列出每一步。只读。
 
 ## 凭证
 

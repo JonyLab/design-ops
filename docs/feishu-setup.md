@@ -21,6 +21,7 @@
 | 发出稿截图 | 获取与上传图片或文件资源（`im:resource`） |
 | 按邮箱找到设计师和产品 | 通过手机号或邮箱获取用户 ID（`contact:user.id:readonly`） |
 | 显示产品的名字（催一下时称呼对方） | 获取用户基本信息（`contact:user.base:readonly`） |
+| （可选）研发、产品私信 Tog 问设计问题 | 读取用户发给机器人的单聊消息（`im:message.p2p_msg:readonly`）；认出提问人是不是产品要读邮箱（`contact:user.email:readonly`） |
 | （可选）看板「转给其他设计师」按姓名搜同事 | 获取部门基础信息、获取用户邮箱信息（`contact:department.base:readonly`、`contact:user.email:readonly`）。不开也能用，转交时手填对方邮箱 |
 
 ## 3. 配回调
@@ -29,8 +30,7 @@
 
 1. **订阅方式**选「使用长连接接收事件 / 回调」。
 2. **回调配置**里添加「卡片回传交互」（`card.action.trigger`）。
-
-不需要订阅任何消息事件：机器人只发消息、收按钮点击，不读聊天内容。
+3. （可选，要让研发、产品私信 Tog 提问时）**事件配置**里添加「接收消息」（`im.message.receive_v1`）。机器人只看单聊里的文字消息，不读群聊。不加这一条，Tog 只发消息、收按钮点击，不读聊天内容。
 
 ## 4. 发布
 

@@ -3,7 +3,7 @@
 // 消息是卡片（JSON 2.0）。Slack 的弹框在飞书里没有，换成在会话里发一张表单卡片，提交后卡片变成「已提交」。
 import * as lark from "@larksuiteoapi/node-sdk";
 import { createReadStream } from "node:fs";
-import type { ActionCtx, Block, Btn, Field, Form, Messenger, Msg, MsgRef, SubmitHandler, Values } from "./model";
+import { blockText, type ActionCtx, type Block, type Btn, type Field, type Form, type Incoming, type Messenger, type Msg, type MsgRef, type SubmitHandler, type Values } from "./model";
 
 /** 统一标记 → 飞书卡片 markdown */
 export function toLarkMd(t: string): string {
@@ -33,6 +33,8 @@ export function renderBlocks(blocks: Block[]): object[] {
   return blocks.map((b) => {
     if (b.t === "md") return mdEl(b.text);
     if (b.t === "ctx") return mdEl(b.texts.join(" · ") || " ", true);
+    // 卡片、表格、列表写成文字（卡片上的链接写成文字链接）
+    if (b.t === "card" || b.t === "table" || b.t === "list") return mdEl(blockText(b));
     const els: object[] = b.buttons.map(button);
     if (b.more?.options.length)
       els.push({
@@ -113,6 +115,27 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
     );
     return { channel: r.data?.chat_id ?? to, ts: r.data?.message_id ?? "" };
   }
+  /** 引用回复：挂在某条消息下面 */
+  async function replyTo(ref: MsgRef, msg_type: string, content: object): Promise<MsgRef> {
+    const r = ok(await client.im.message.reply({ path: { message_id: ref.ts }, data: { msg_type, content: JSON.stringify(content) } }), "回复");
+    return { channel: r.data?.chat_id ?? ref.channel, ts: r.data?.message_id ?? "" };
+  }
+
+  let messageFn: ((m: Incoming) => Promise<void>) | undefined;
+  /** 单聊里收到的文字消息（Tog 代理对话）；群聊、非文字、机器人自己的都不收 */
+  async function onMessage(data: any) {
+    const ev = data?.event ?? data;
+    const msg = ev?.message;
+    if (!messageFn || msg?.chat_type !== "p2p" || msg?.message_type !== "text" || ev?.sender?.sender_type !== "user") return;
+    let text = "";
+    try {
+      text = String(JSON.parse(msg.content ?? "{}").text ?? "").trim();
+    } catch {}
+    const user = ev?.sender?.sender_id?.open_id;
+    if (!text || !user || !msg.message_id) return;
+    const anchor = { channel: msg.chat_id ?? user, ts: msg.message_id };
+    later("收消息", () => messageFn!({ user, text, anchor, convo: msg.chat_id ?? user }));
+  }
 
   /** 卡片按钮、「⋯」、表单提交都走这里；要在 3 秒内回应，所以真正的处理放到后台 */
   async function onCard(data: any) {
@@ -152,6 +175,10 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
       const u = await client.contact.user.get({ path: { user_id: id }, params: { user_id_type: "open_id" } }).catch(() => undefined);
       return { id, name: u?.data?.user?.name ?? undefined };
     },
+    async userEmail(id) {
+      const u = await client.contact.user.get({ path: { user_id: id }, params: { user_id_type: "open_id" } }).catch(() => undefined);
+      return u?.data?.user?.email?.toLowerCase() || undefined;
+    },
     async listPeople() {
       // 按部门遍历通讯录（需要通讯录部门、用户基本信息和邮箱的读权限，见 docs/feishu-setup.md）；拿不到就返回空，转交时手填邮箱
       const out: { name: string; email: string; title: string }[] = [];
@@ -176,8 +203,9 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
       // 飞书直接按 open_id 发私聊，不用先开会话
       return userId;
     },
-    async post(to, m) {
-      return send(to, "interactive", card(m.text, renderBlocks(m.blocks)));
+    async post(to, m, thread) {
+      const c = card(m.text, renderBlocks(m.blocks));
+      return thread ? replyTo(thread, "interactive", c) : send(to, "interactive", c);
     },
     async update(ref, m) {
       await client.im.message
@@ -194,7 +222,7 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
     async sendText(to, text) {
       await send(to, "text", { text });
     },
-    async uploadImages(to, files, comment) {
+    async uploadImages(to, files, comment, thread) {
       const keys: string[] = [];
       for (const f of files) {
         const r: any = await client.im.image.create({ data: { image_type: "message", image: createReadStream(f) } });
@@ -202,7 +230,9 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
         if (!key) throw new Error(`截图上传失败：${f}`);
         keys.push(key);
       }
-      await send(to, "interactive", card(comment, [mdEl(comment), ...keys.map((img_key) => ({ tag: "img", img_key, alt: plain(comment) }))]));
+      const c = card(comment, [mdEl(comment), ...keys.map((img_key) => ({ tag: "img", img_key, alt: plain(comment) }))]);
+      if (thread) await replyTo(thread, "interactive", c);
+      else await send(to, "interactive", c);
     },
     async permalink(ref) {
       // 飞书没有单条消息的链接，给会话的链接
@@ -211,6 +241,12 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
     async openForm(a, form) {
       await send(a.ref?.channel ?? a.user, "interactive", renderForm(form));
     },
+    onMessage(fn) {
+      messageFn = fn;
+    },
+    async setStatus() {
+      // 飞书没有「正在输入」这类状态，什么都不做
+    },
     onAction(match, fn) {
       actions.push({ match, fn });
     },
@@ -218,7 +254,7 @@ export function createFeishu(): Messenger & { handleCard(data: unknown): Promise
       forms.set(form, h);
     },
     async start() {
-      const dispatcher = new lark.EventDispatcher({}).register({ "card.action.trigger": onCard } as any);
+      const dispatcher = new lark.EventDispatcher({}).register({ "card.action.trigger": onCard, "im.message.receive_v1": onMessage } as any);
       const ws = new lark.WSClient({ appId, appSecret, domain, loggerLevel: lark.LoggerLevel.warn });
       await ws.start({ eventDispatcher: dispatcher });
     },

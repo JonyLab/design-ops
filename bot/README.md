@@ -1,6 +1,6 @@
 # bot · 设计预审机器人（Slack / 飞书）
 
-「设计助手」（Design Desk）机器人，本机 launchd 常驻。聊天平台可选 Slack（Socket Mode）或飞书（长连接），都不需要公网地址；下文写「Slack」的地方用飞书时同理，弹框在飞书里是表单卡片。代码结构见文末「适配层」。设计日常只点三次：**开始出稿 → 发给产品 → 快审通过**。
+机器人 Tog（设计助手），本机 launchd 常驻。聊天平台可选 Slack（Socket Mode）或飞书（长连接），都不需要公网地址；下文写「Slack」的地方用飞书时同理，弹框在飞书里是表单卡片。代码结构见文末「适配层」。设计日常只点三次：**开始出稿 → 发给产品 → 快审通过**。
 
 ## 消息和按钮（2026-11-17 已实现）
 
@@ -81,9 +81,40 @@ prd-review-shadow（每 30 分钟）──写 outbox/review-*.json──▶ 机�
 
 测试数据的 id 和 work_item_id 都以 `test-` 开头，pm_email 用自己的邮箱，问题就发给自己。测试需求不写 state.json；台账只在文件里带了 `ledger_record_id` 时写（台账里有一行「【测试，可删】出稿链路自测」，`reczz28ab6jmROtU`）。把测试文件先写成 `.tmp` 再改名放进 `outbox/`，30 秒内会收到消息。
 
+## 消息排版（2026-11-26）
+
+「出稿完成」「预审结果」用新零件：顶部一张卡片（标题、副标题、一句结论，链接做成卡片上的按钮），页面清单用表格（一条消息只能一个），质检问题、体验体检、P0 用列表；AI 自评和你不一致时单独一行 ⚠️。底部只留操作按钮。Slack 消息里 card、carousel、table、rich_text 列表能用，alert 不能用（实测）。
+
+## 设计系统待优化（2026-11-26）
+
+`src/ds-backlog.ts`。每周一 10:00 定时任务 `ds-backlog-weekly` 写 `outbox/ds_backlog-<周>.json`（最多 5 条，每条有出处），机器人私信清单：
+
+| 消息 | 主按钮 | 其他 |
+| --- | --- | --- |
+| 设计系统待优化 · 周（设计师） | **提进 Meegle**：弹框里每条可改标题、说明，去掉勾选的以后不再提；确认后每条排一个 `meegle-ops/` 建单任务 | 这周不提 |
+
+- 建单由 Meegle 回写（`prompts/meegle-writeback.md` 第 3.5 步）做：需求类型「个人需求」（模板 id 按你的 Meegle 空间填），标题加「【设计系统】」，排下个迭代（今天之后第二个迭代），P2（3 个以上需求或卡住出稿 P1），提出方「设计」，描述里列出处。先按标题查重，重跑不会建两条。回写白名单为此多了 `search_by_mql`、`create_workitem`。
+- 已提过的问题又在新需求里出现：清单的 `also`，确认时在原单下追加评论。
+- 记录在 bot-state.json 的 `ds_backlog`（`batches` 每周清单、`items` 每条问题：建单中 / 已提 / 没建上 / 去掉）。新一周的清单到了，上周没过目的作废。
+- 看板左侧「设计系统待优化」：待过目的清单（去聊天里过目）、已提的每条（类型、优先级、几个需求、进行中 / 已完成、Meegle 链接），没建上的可重试。状态随顶栏「刷新」一起从 Meegle 同步（`ds:<id>` 混在同步清单里）。
+
+## Tog 代理对话
+
+研发、产品私信 Tog 提问（Slack 也可以从顶栏打开 Tog），`src/agent-chat.ts` 交给设计 agent（`src/design-agent.ts`）作答：
+
+- 先从问题里认需求（编号或需求名）；同一对话接着问沿用上一个需求。
+- 提问人：设计师本人、产品（在发过问题的产品名单里），其余按研发算。
+- 认不出需求也不回问：按「没指定需求」交给设计 agent，通用问题按设计系统答，它觉得非问不可才问；它反问后，对方的回复和原问题拼起来再答。
+- 自己答、先问清楚：直接回。先答后报：回了再私信设计师过目。转给该定的人：告诉提问人已转，私信设计师；转产品、合规、研发也先经设计师。
+- 反馈（持续进化的原料）：回答下面有「👍 答对了 / 👎 没答对」，差评可补一句并私信设计师；私信设计师的那条有「答得对 / 判错了」，判错要选应该是哪一档、可写该怎么答；同一对话里接着追问记一笔「追问」。都记在数据目录 `agent-feedback.jsonl`，按问答编号对 `agent-qa.jsonl`。
+- 知识库（`src/knowledge.ts`）：私信设计师的那条有「我来答」，设计师写的答案存进数据目录 `agent-knowledge.jsonl`（只适用于这条需求 / 通用），可勾选由 Tog 在原对话里转达；「判错了」里写的「该怎么答」也存进去。设计 agent 答题时材料里带上这条需求的和通用的条目，需求索引里每条附最近 5 条；同类问题照答，和规范冲突以设计师答的为准。
+- 回答样式：先在问题下面回一条「正在查…」（Slack 还会显示「正在思考」状态），查完在同一条消息上换成结论和展开；下面一行档位标记（✅ 直接答 / 🟡 设计师会过目 / ❓ 先确认 / ↗ 已转给谁）和依据小标签（📘 设计系统、🧑 设计师答过、📄 需求材料），有设计稿就放「看设计稿」按钮。设计 agent 另给的表格、卡片、步骤、提醒写成文字列表，两个平台显示一样。
+- 设计 agent 异步跑，同时最多 2 个；设计系统规范由 `scripts/deploy-bot.sh` 拷到 `~/Library/Application Support/prd-review-bot-ds`，设计系统改了要重新部署。
+- Slack：订阅 `message.im`，消息标签不能是只读；想要顶栏入口就打开 Agent experience（见 `slack-manifest.json`）。飞书：订阅「接收消息」事件，见 `docs/feishu-setup.md`。不想开这个功能就不订阅，机器人其余部分照常。
+
 ## 运行
 
-Token 存在钥匙串：`prd-review-bot-token`（xoxb-）、`prd-review-app-token`（xapp-）。权限只有 `chat:write`、`im:write`、`users:read`、`users:read.email`、`files:write`（截图用 files:write 上传）。
+Token 存在钥匙串：`prd-review-bot-token`（xoxb-）、`prd-review-app-token`（xapp-）。权限：`chat:write`、`im:write`、`users:read`、`users:read.email`、`files:write`（截图用 files:write 上传），Tog 代理对话另要 `assistant:write`、`im:history`。
 常驻：改完代码跑 `bunx tsc --noEmit`，再跑 `../scripts/deploy-bot.sh`，它把 bot 拷到 `~/Library/Application Support/prd-review-bot` 并重载 launchd 服务。
 日志：`~/Library/Logs/prd-review-bot.log`。本地调试可直接 `./run.sh`（先 `launchctl unload ~/Library/LaunchAgents/local.design-ops.prd-review-bot.plist`，避免两个进程同时连）。Slack App 配置见 `slack-manifest.json`。
 

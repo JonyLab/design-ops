@@ -16,6 +16,7 @@ description: 看板上点「刷新」时跑：只读 Meegle，拉各需求的当
 提示词最前面会给出要同步的需求清单（JSON 数组）和结果文件路径。每项：
 `{"wid": "看板上的编号", "mid": "Meegle 工作项编号", "watch_done": true/false}`
 watch_done 为 true 的，要额外看「UI/UX 设计」节点（node id `state_1`）是否已完成。
+wid 以 `ds:` 开头的是设计系统待优化的个人需求（不是设计需求）：只要第 2 步的当前节点（从 get_workitem_brief 取；已经完成、没有进行中的节点就写 []），不取迭代和设计排期。
 
 ## 步骤
 1. 用 ToolSearch 加载 mcp__meegle__search_by_mql、mcp__meegle__get_workitem_brief、mcp__meegle__get_node_detail。空间 project_key 固定为 `<project_key>`。
