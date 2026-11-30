@@ -28,7 +28,7 @@ need() { # 变量名 说明
 maybe() { # 变量名 不填会怎样
   if [[ -n ${(P)1:-} ]]; then ok "$1 = ${(P)1}"; else opt "$1 没填（可选）" "$2"; fi
 }
-need CHAT "slack 或 feishu"
+need CHAT "slack、feishu，或 none（不建机器人，只用本机看板）"
 need DESIGNER_EMAIL "你在聊天平台里的邮箱：机器人私信谁"
 need DESIGN_REPO "设计系统仓库的位置"
 [[ -n ${DESIGN_REPO:-} && ! -d $(expand "$DESIGN_REPO") ]] && miss "DESIGN_REPO 指向的文件夹不存在：$DESIGN_REPO" "检查路径"
@@ -44,6 +44,12 @@ if [[ ${TRACKER:-meegle} == meegle ]]; then
   fi
   maybe TRACKER_PROJECT_URL "看板「项目」页不显示项目链接"
 fi
+need DESIGNER_OPEN_ID "你的飞书 open_id（预审文档里 @ 你）：lark-cli contact +get-user"
+need DESIGN_SYSTEM_URL "Claude Design 里设计系统的链接：AI 出稿用的组件都从这里来"
+need DESIGN_TYPE_URL "Claude Design 里「Design」类型的链接：新建画布用"
+maybe DESIGN_SAMPLE_CANVAS_URL "AI 出稿没有样板画布可照着组织"
+maybe FIGMA_LIBRARY_FILEKEY "APP 页出不了 Figma 稿"
+maybe BUSINESS_LINES "台账「业务线」列只有 APP / 其他"
 maybe DS_SKILL_DIR "Tog 答问时读不到设计系统规范，只按预审报告和决策记录答"
 [[ -n ${DS_SKILL_DIR:-} && ! -d $(expand "$DS_SKILL_DIR") ]] && miss "DS_SKILL_DIR 指向的文件夹不存在：$DS_SKILL_DIR" "检查路径"
 maybe SHARE_BASE_URL "AI 出稿的说明页和 demo 发布不了（scripts/publish-draft.py）"
@@ -85,6 +91,7 @@ key() { # 名称 用途
 }
 b0=$bad
 case ${CHAT:-slack} in
+  none) ok "只用看板（CHAT=none），不需要机器人凭证；发给产品的话在看板上复制后自己发" ;;
   feishu|lark)
     key prd-review-feishu-app-id "飞书应用 App ID"; key prd-review-feishu-app-secret "飞书应用 App Secret"
     (( bad > b0 )) && print "      → 在开发者后台「凭证与基础信息」里找：https://open.feishu.cn/app （Lark：https://open.larksuite.com/app）；步骤见 $ROOT/docs/feishu-setup.md" ;;
@@ -104,11 +111,11 @@ fi
 # ---------- 5. 定时任务 ----------
 head_ "5. 定时任务（Claude 应用 → 侧边栏「已计划」）"
 # 要换成你自己的值的占位；<需求编号>、<work_item_id> 这类是运行时填的，不用改
-FILL=("<project_key>" "<你的 Meegle 空间 project_key>" "<你的飞书 open_id>" "<你的 Figma 组件库 fileKey>" "<你的设计系统 Artifact 链接>" "<参照样板画布链接>" "<Claude Design 里 Design 类型的 type_url>" "<业务线 A>" "<业务线 B>")
+FILL=("<project_key>" "<你的飞书 open_id>" "<你的设计系统 Artifact 链接>" "<Claude Design 里 Design 类型的 type_url>")
 task() { # 任务名 用途 必需?
   local f="$TASKS/$1/SKILL.md"
   if [[ ! -f $f ]]; then
-    if [[ $3 == need ]]; then miss "还没建定时任务 $1（$2）" "在 Claude 应用侧边栏「已计划」里新建，内容用 $ROOT/scheduled-task/$1.md"; else opt "没建定时任务 $1（$2，可选）" "要用就照 $ROOT/scheduled-task/$1.md 建"; fi
+    if [[ $3 == need ]]; then miss "还没建定时任务 $1（$2）" "python3 $ROOT/scripts/install-tasks.py --write 生成填好的内容，在 Claude 应用侧边栏「已计划」新建同名任务时粘贴"; else opt "没建定时任务 $1（$2，可选）" "要用就跑 python3 $ROOT/scripts/install-tasks.py --write，再照提示建"; fi
     return
   fi
   local left=() p
@@ -122,8 +129,8 @@ task() { # 任务名 用途 必需?
     [[ ! -e $(expand "$q") ]] && paths+=("$q")
   done
   if (( ${#left} == 0 && ${#paths} == 0 )); then ok "$1（$2）"; return; fi
-  (( ${#left} )) && miss "$1 里还有没换的占位：${(j:、:)left}" "改 $f（每个占位去哪查，见 README「上手」的占位表）"
-  (( ${#paths} )) && miss "$1 里这些路径在本机不存在：${(j:、:)paths}" "换成你的实际路径（改 $f）"
+  (( ${#left} )) && miss "$1 里还有没换的占位：${(j:、:)left}" "在 config.env 填好对应的值，再跑 python3 $ROOT/scripts/install-tasks.py --write（不用手改任务）"
+  (( ${#paths} )) && miss "$1 里这些路径在本机不存在：${(j:、:)paths}" "检查 config.env 的 DESIGN_REPO、DS_SKILL_DIR，再跑 python3 $ROOT/scripts/install-tasks.py --write（会换成本机路径）"
 }
 need_link=0
 task prd-review-shadow "PRD 预审" need

@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 [[ -f ../config.env ]] && { set -a; source ../config.env; set +a; }
 case "${CHAT:-slack}" in
+  none) ;;  # 只用看板，不连聊天平台，不取凭证
   feishu|lark)
     export FEISHU_APP_ID="$(security find-generic-password -s prd-review-feishu-app-id -w)"
     export FEISHU_APP_SECRET="$(security find-generic-password -s prd-review-feishu-app-secret -w)" ;;

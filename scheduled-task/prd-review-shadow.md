@@ -40,7 +40,7 @@ description: 工作日每 30 分钟巡检 Design Sync / UI/UX 设计节点的需
 
 ## 第 1 步：找候选需求
 用 ToolSearch 加载 Meegle MCP 工具（mcp__meegle__search_by_mql、mcp__meegle__get_workitem_brief、mcp__meegle__search_user_info 等）。执行：
-- project_key: <你的 Meegle 空间 project_key>
+- project_key: <project_key>
 - mql: SELECT `work_item_id`, `name`, in_progress_nodes_name() FROM `<project_key>`.`story` WHERE array_contains(`__UI & UX`, current_login_user()) AND in_progress_nodes_name() is not null LIMIT 50
 - count 超过 50 时，按工具说明用 session_id + group_pagination_list 翻页取全。
 - 在结果里筛出「Ongoing node」列表包含 name 为 "Design Sync" 或 "UI/UX Design" 的需求（有的产品会跳过 Design Sync，直接把需求推进「UI/UX 设计」，只认 Design Sync 会漏）。注意：在 WHERE 里用 array_contains(in_progress_nodes_name(), ...) 会返回空，必须取回后自己筛。

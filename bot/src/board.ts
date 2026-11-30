@@ -6,7 +6,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
-import { CHAT_NAME } from "./chat/name";
+import { BOARD_ONLY, CHAT_NAME } from "./chat/name";
 import { BASE, REPLIES, isTest, loadState, meegleProjectUrl, meegleUrl, readShadow } from "./store";
 import { KIND_LABEL } from "./corrections";
 import { computeAccuracy, computeAttention, computeMetrics, computeTargets, type Status, type Tile } from "./metrics";
@@ -28,6 +28,8 @@ export type BoardActions = {
   nudgePreview(wid: string): Promise<{ to: string; text: string }>;
   resendPreview(wid: string): Promise<{ to: string; text: string }>;
   sendPmPreview(wid: string): Promise<{ to: string; text: string }>;
+  /** 只用看板时：记产品答复的模板（每个问题后面留「答：」） */
+  answerTemplate?(wid: string): Promise<{ to: string; text: string }>;
   draftPlan(wid: string): Promise<{
     legacy: boolean;
     onlyUnlocked?: boolean;
@@ -47,7 +49,7 @@ type Btn = {
   act?: string;
   arg?: string;
   href?: string;
-  dialog?: "nudge" | "redo" | "draft" | "resend" | "link" | "linkdone" | "postpone" | "sendpm" | "setsched" | "handoff" | "passreview" | "changes" | "sharereview";
+  dialog?: "answer" | "nudge" | "redo" | "draft" | "resend" | "link" | "linkdone" | "postpone" | "sendpm" | "setsched" | "handoff" | "passreview" | "changes" | "sharereview";
   confirm?: string;
   primary?: boolean;
   disabled?: boolean;
@@ -683,8 +685,9 @@ function attachOf(d: DraftEntry, url?: string, stale = false): NonNullable<Card[
     where: url ? `${d.result?.canvas_url ? "Claude Design 分享页" : "分享页"}${stale ? "（上次导出）" : ""}` : d.result?.preview?.steps ? "本机预览" : "截图",
   };
 }
+// 只用看板时没有聊天消息可跳
 const slack = (ref: MsgRef | undefined, label: string, primary = false): Btn[] =>
-  ref ? [{ label, href: `/go?c=${encodeURIComponent(ref.channel)}&t=${encodeURIComponent(ref.ts)}`, primary }] : [];
+  ref && !BOARD_ONLY ? [{ label, href: `/go?c=${encodeURIComponent(ref.channel)}&t=${encodeURIComponent(ref.ts)}`, primary }] : [];
 
 function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
   const s = loadState();
@@ -898,6 +901,7 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
       if (sentReqs.length) {
         c.extra.push(`追问等产品回复 ${ago(parseTime(sentReqs[0].sent_at))}`);
         c.menu.unshift({ label: "催一下产品", dialog: "nudge", arg: id });
+        if (BOARD_ONLY) c.menu.unshift({ label: "记下产品答复", dialog: "answer", arg: id });
       }
     } else if (sentReqs.length || (legacySent && p0Short.length > 0 && !hasAnswer && !waitingDesigner)) {
       const q = sentReqs[0] as ReqEntry | undefined;
@@ -910,7 +914,11 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
         c.acts.push({ label: "重新发给产品", dialog: "resend", arg: id, primary: true }, { label: "催一下", dialog: "nudge", arg: id });
         c.hint = "旧方式发的，产品没有答复表单。重发后产品在表单里逐条答，答复自动回填文档和台账。";
       } else {
-        c.acts.push({ label: "催一下", dialog: "nudge", arg: id, primary: days(since) >= 2 }, ...slack(rv?.msg, "去 Slack"));
+        if (BOARD_ONLY) {
+          // 产品回你以后，把答复贴进来；催一下是复制一段话自己发
+          c.acts.push({ label: "记下答复", dialog: "answer", arg: id, primary: true }, { label: "催一下", dialog: "nudge", arg: id });
+          c.hint = "产品回你以后，点「记下答复」把答复贴进来，就能按答复出稿。";
+        } else c.acts.push({ label: "催一下", dialog: "nudge", arg: id, primary: days(since) >= 2 }, ...slack(rv?.msg, "去 Slack"));
       }
       if (okPages) c.menu.push({ label: `先出 ${okPages} 页`, dialog: "draft", arg: id, tip: `等产品的同时，没被 P0 卡住的 ${okPages} 页可以先出：先列出要出哪几页，确认后才排队` });
     } else if (waitingDesigner) {
@@ -1223,7 +1231,7 @@ function menuGroup(b: Btn): number {
   if (b.href) return b.href.startsWith("claude:") ? 0 : 4;
   if (b.dialog && ["draft", "redo", "link", "linkdone", "passreview", "changes"].includes(b.dialog)) return 0;
   if (b.act && ["cancel", "share", "approve", "approve_done", "retry", "redo", "link", "link_done", "draft"].includes(b.act)) return 0;
-  if (b.dialog && ["nudge", "resend", "sendpm", "sharereview"].includes(b.dialog)) return 1;
+  if (b.dialog && ["answer", "nudge", "resend", "sendpm", "sharereview"].includes(b.dialog)) return 1;
   if (b.act === "decline_pm") return 1;
   if (b.dialog && ["setsched", "postpone", "handoff"].includes(b.dialog)) return 2;
   return 3;
@@ -2221,7 +2229,7 @@ ${weekly ? `<a href="${esc(weekly)}" target="_blank" rel="noreferrer" class="n-e
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>设计需求看板</title>
 <script>try{const t=localStorage.getItem("board-theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch{}</script>
-<style>${CSS}</style></head><body data-build="${BUILD}" data-mask="${mask ? "1" : "0"}">
+<style>${CSS}</style></head><body data-build="${BUILD}" data-mask="${mask ? "1" : "0"}" data-board-only="${BOARD_ONLY ? "1" : "0"}">
 <div class="app">
 <aside class="side">
   <div class="brand"><span class="logo">${laneIcon("ai", "logo-ico")}</span><div><b>设计助手</b><span>Design Desk</span></div></div>
@@ -2310,6 +2318,11 @@ document.addEventListener("click", (ev) => {
   try { theme === "system" ? localStorage.removeItem("board-theme") : localStorage.setItem("board-theme", theme); } catch {}
   applyTheme(theme);
 });
+// 只用看板（CHAT=none）：发给产品、催一下时把文字复制下来，你自己用 Slack / 飞书发
+const BOARD_ONLY = document.body.dataset.boardOnly === "1";
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
 async function api(path, body) {
   const r = await fetch(path, { method: body ? "POST" : "GET", headers: { "content-type": "application/json", "x-board": "1" }, body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({ ok: false, msg: "服务没响应" }));
@@ -2628,8 +2641,9 @@ document.addEventListener("click", async (ev) => {
     b.disabled = true;
     try {
       const p = await api("/api/nudge?wid=" + encodeURIComponent(arg));
-      openDlg({ title: "催一下 " + p.to, sub: "确认后由机器人私信给产品，话术可以改。", text: p.text, ok: "发给 " + p.to, rows: 10 }, async (text) => {
-        const j = await api("/api/act", { act: "nudge", arg, text }); toast(j.msg);
+      openDlg({ title: "催一下 " + p.to, sub: BOARD_ONLY ? "话术可以改。确认后复制下来，你自己发给产品。" : "确认后由机器人私信给产品，话术可以改。", text: p.text, ok: BOARD_ONLY ? "复制并记为已催" : "发给 " + p.to, rows: 10 }, async (text) => {
+        const copied = BOARD_ONLY && await copyText(text);
+        const j = await api("/api/act", { act: "nudge", arg, text }); toast(BOARD_ONLY ? (copied ? "已复制，去聊天里发给 " + p.to : "已记为已催；没能自动复制，请手动复制对话框里的文字") : j.msg);
       });
     } catch (err) { toast(err.message, true); }
     b.disabled = false;
@@ -2665,8 +2679,20 @@ document.addEventListener("click", async (ev) => {
     b.disabled = true;
     try {
       const p = await api("/api/sendpm?wid=" + encodeURIComponent(arg));
-      openDlg({ title: "发给 " + p.to, sub: "预审准备好的问题，确认后机器人私信产品，带「逐条回复」表单。每段一个问题；【】里是 P0 标题，用来对上台账，别改；「- 」开头的是选项，可加可删；「建议：」是建议答案，产品 3 个工作日不回就按它处理，删掉这行就一直等产品答；整段删掉就是不问这条。不急的需求排进产品当天的汇总（10:30 / 16:30）一起发。", text: p.text, ok: "发给 " + p.to, rows: 14 }, async (text) => {
-        const j = await api("/api/act", { act: "sendpm", arg, text }); toast(j.msg);
+      openDlg({ title: "发给 " + p.to, sub: BOARD_ONLY ? "预审准备好的问题，可以删改。确认后复制下来，你自己用聊天发给产品；产品回你以后，在这张卡上点「记下答复」贴进来。每段一个问题；【】里是 P0 标题，记答复时要用，别改；「- 」开头的是选项；整段删掉就是不问这条。" : "预审准备好的问题，确认后机器人私信产品，带「逐条回复」表单。每段一个问题；【】里是 P0 标题，用来对上台账，别改；「- 」开头的是选项，可加可删；「建议：」是建议答案，产品 3 个工作日不回就按它处理，删掉这行就一直等产品答；整段删掉就是不问这条。不急的需求排进产品当天的汇总（10:30 / 16:30）一起发。", text: p.text, ok: BOARD_ONLY ? "复制并记为已发" : "发给 " + p.to, rows: 14 }, async (text) => {
+        const copied = BOARD_ONLY && await copyText(text);
+        const j = await api("/api/act", { act: "sendpm", arg, text }); toast(BOARD_ONLY ? (copied ? "已复制，去聊天里发给 " + p.to : "已记为已发；没能自动复制，请手动复制对话框里的文字") : j.msg);
+      });
+    } catch (err) { toast(err.message, true); }
+    b.disabled = false;
+    return;
+  }
+  if (b.dataset.dialog === "answer") {
+    b.disabled = true;
+    try {
+      const p = await api("/api/answer?wid=" + encodeURIComponent(arg));
+      openDlg({ title: "记下 " + p.to + " 的答复", sub: "把产品的答复写在每段「答：」后面，没答的留空。正好是某个选项就写选项原文，后面可以接补充说明。记下后就能按答复出稿。", text: p.text, ok: "记下答复", rows: 16 }, async (text) => {
+        const j = await api("/api/act", { act: "record_answer", arg, text }); toast(j.msg); await refresh(true);
       });
     } catch (err) { toast(err.message, true); }
     b.disabled = false;
@@ -3712,6 +3738,10 @@ export function startBoard(actions: BoardActions) {
       }
       if (url.pathname === "/api/resend") {
         return json(res, 200, { ok: true, ...(await actions.resendPreview(url.searchParams.get("wid") ?? "")) });
+      }
+      if (url.pathname === "/api/answer") {
+        if (!actions.answerTemplate) return json(res, 404, { ok: false, msg: "没有这个功能" });
+        return json(res, 200, { ok: true, ...(await actions.answerTemplate(url.searchParams.get("wid") ?? "")) });
       }
       if (url.pathname === "/api/nudge") {
         return json(res, 200, { ok: true, ...(await actions.nudgePreview(url.searchParams.get("wid") ?? "")) });

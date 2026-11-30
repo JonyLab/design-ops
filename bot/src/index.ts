@@ -2,6 +2,8 @@
 // 预审结果 → 私信设计（开始出稿 / 发给产品 / 预审详情 / ⋯）→ 产品逐条答复 → 按答复出稿 / 再问一句
 // 出稿任务写进 draft-jobs/，由 Claude 应用的定时任务 ai-draft-runner 领取执行，结果写回 draft-results/。
 import { chat, list, str, type Block, type Submission } from "./chat";
+import { BOARD_ONLY } from "./chat/name";
+import { answerTemplateText, parseAnswers } from "./answers";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
@@ -217,7 +219,8 @@ async function sendToPm(s: State, e: ReqEntry) {
     e.status = "sent_to_pm";
     // 不急的排进这位产品的汇总（10:30 / 16:30 一条）；急的需求、你的追问、测试马上发
     const wid = e.req.work_item_id;
-    if (process.env.NOTIFY_MODE === "now" || isTest(wid) || isTest(e.req.id) || e.origin === "followup" || urgent(s, wid)) {
+    // 只用看板时你已经自己发出去了，马上记为已发，不排汇总
+    if (BOARD_ONLY || process.env.NOTIFY_MODE === "now" || isTest(wid) || isTest(e.req.id) || e.origin === "followup" || urgent(s, wid)) {
       await deliverToPm(e, pmId, designer);
       logNotify({ to: e.req.pm_name, role: "pm", tier: "now", kind: "pm_request", wid });
     } else {
@@ -1779,8 +1782,29 @@ async function finishAnswer(s: State, e: ReqEntry, answers: Answer[], other: str
   });
 }
 
+// ---- 只用看板（CHAT=none）：产品回你以后，在看板上把答复贴进来 ----
+/** 这条需求正在等产品答复的那一组问题（最新发的） */
+function waitingRequest(s: State, wid: string): ReqEntry | undefined {
+  return Object.values(s.requests)
+    .filter((r) => r.req.work_item_id === wid && r.status === "sent_to_pm")
+    .sort((a, b) => (b.sent_at ?? "").localeCompare(a.sent_at ?? ""))[0];
+}
+async function recordAnswerFromBoard(wid: string, text: string): Promise<string> {
+  return withState(async (s) => {
+    const e = waitingRequest(s, wid);
+    if (!e) throw new Error("这条需求现在没有在等产品答复的问题");
+    const answers = parseAnswers(e, text);
+    const n = answers.filter((a) => a.choice || a.note).length;
+    if (!n) throw new Error("一条答复都没认出来：每段保留开头的【标题】，答复写在「答：」后面");
+    await finishAnswer(s, e, answers, undefined, await getDesigner());
+    return `已记下 ${n}/${answers.length} 条答复，可以按答复出稿了`;
+  });
+}
+
 /** 发给产品后到期还没回：有建议答案的按建议处理，产品之后随时能改 */
 async function applyDueDefaults(s: State) {
+  // 只用看板时产品收到的是你手动转的文字，不知道「到期按建议处理」这条规矩，不自动处理
+  if (BOARD_ONLY) return;
   const today = bjDate();
   for (const e of Object.values(s.requests)) {
     if (e.status !== "sent_to_pm" || !e.due || today <= e.due || !e.pm_msg) continue;
@@ -1899,6 +1923,11 @@ startBoard({
   },
   resendPreview,
   sendPmPreview,
+  answerTemplate: async (wid) => {
+    const e = waitingRequest(loadState(), wid);
+    if (!e) throw new Error("这条需求现在没有在等产品答复的问题");
+    return { to: e.req.pm_name, text: answerTemplateText(e) };
+  },
   nudgePreview: async (wid) => {
     const t = await nudgeTarget(loadState(), wid);
     return { to: t.pmName, text: t.text };
@@ -1947,6 +1976,8 @@ startBoard({
         return nudge(arg, need("消息不能为空"));
       case "sendpm":
         return sendPmFromBoard(arg, need("至少留一个问题"));
+      case "record_answer":
+        return recordAnswerFromBoard(arg, need("把产品的答复贴进来"));
       case "decline_pm": {
         const e = pendingRequest(loadState(), arg);
         if (!e) throw new Error("这条没有等你确认的问题了");

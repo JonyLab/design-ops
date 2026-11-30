@@ -1,8 +1,7 @@
 #!/bin/zsh
-# 把 Claude 应用里的定时任务提示词拷进仓库。任务以 ~/.claude 里那份为准（应用读它），改完任务后跑一次再提交。
+# 把 Claude 应用里的定时任务拷回仓库模板（scheduled-task/），你的配置值和本机路径会换回占位，可以放心提交。
+# 反方向（模板 → 应用）用 scripts/install-tasks.py --write。
 set -e
 cd "$(dirname "$0")/.."
-for t in prd-review-shadow ai-draft-runner ds-backlog-weekly; do
-  cp ~/.claude/scheduled-tasks/$t/SKILL.md scheduled-task/$t.md
-done
+python3 scripts/install-tasks.py --back
 git --no-pager diff --stat -- scheduled-task/ || true

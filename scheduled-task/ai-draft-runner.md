@@ -64,7 +64,7 @@ description: 工作日每 10 分钟领一个「设计助手」机器人排的出
 - 画布的网址写进结果的 canvas_url。
 
 **设计系统：一律用团队的设计系统**（设计师指定，不用别的、不用默认的、不自己配色）
-- 地址：`<你的设计系统 Artifact 链接>`，装到画布的 `project/ds/ds/`（Design 类型规定文件夹按系统的 namespace 起名，这里假设叫 `ds`，组件全局名 `window.DS`）。按 Design 类型说明的「Install」和 `artifact-type/reference/design-system-components.md` 装：用 `files` 的 `{artifact, path}` 由服务器把系统 README 里列的样式、字体、组件包（bundle.css、bundle.js）、`tokens.json` 拷到 `ds/ds/` 下同样的相对位置，`designSystems` 里加一条记录。画布已经装过（重出、补出）就不用重装；旧画布记录的是旧版系统时沿用旧系统，不要换装。
+- 地址：`<你的设计系统 Artifact 链接>`。组件全局名和安装文件夹以系统自己的说明为准：先读系统的 `project/design-system.json`（或 README）里写的 namespace，装到画布的 `project/ds/<namespace>/`（Design 类型规定文件夹按 namespace 起名），组件全局名是 `window.<全局名>`。**下文统一用 `DS` 代指这个全局名、`ds/ds/` 代指这个文件夹，写的时候换成系统实际的名字**。按 Design 类型说明的「Install」和 `artifact-type/reference/design-system-components.md` 装：用 `files` 的 `{artifact, path}` 由服务器把系统 README 里列的样式、字体、组件包（bundle.css、bundle.js）、`tokens.json` 拷到这个文件夹下同样的相对位置，`designSystems` 里加一条记录。画布已经装过（重出、补出）就不用重装；旧画布记录的是旧版系统时沿用旧系统，不要换装。
 - 动手前先读系统的 `project/README.md`，用到哪个组件就先读它的组件说明（一次并行读完）；整页先读外框组件（例如 AppShell）。
 - 整页用系统的外框组件包起来（`locale="zh-CN"`），页面内容放进内容卡片；面包屑和操作按钮在卡内首行。组件全部用真组件：`<x-import component-from-global-scope="DS.Button" ...>`，图标用 `DS.Icons.<Lucide 名>`，外层包 `DS.UiConfigProvider locale="zh-CN"`（系统默认英文时，我们出中文稿）。颜色只用系统的语义类和变量（`var(--background)`、`var(--foreground-muted)`、`var(--border-subtle)`、`var(--primary)` 等），不写 hex、不用原色色阶；品牌色只给主按钮、选中态、焦点、链接；二级导航、分页、Tab 的选中保持中性；一个区域只一个主按钮，放操作组最右；链接用 `TextLink`；单号、账号这类字母数字混排的串用等宽字体，金额、日期、数量不用。
 - 每屏的 `<head>` 在 `support.js` 那行后面依次引用系统的样式、字体和组件包（`ds/ds/` 下）。

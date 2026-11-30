@@ -26,6 +26,7 @@ set -a; source "$DST/config.env"; set +a
 export PRD_REVIEW_DIR="$HOME/Library/Application Support/prd-review-shadow"
 [[ -d "$DS_DST" ]] && export DESIGN_SYSTEM_DIR="$DS_DST"
 case "\${CHAT:-slack}" in
+  none) ;;  # 只用看板，不连聊天平台，不取凭证
   feishu|lark)
     export FEISHU_APP_ID="\$(security find-generic-password -s prd-review-feishu-app-id -w)"
     export FEISHU_APP_SECRET="\$(security find-generic-password -s prd-review-feishu-app-secret -w)" ;;
