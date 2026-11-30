@@ -389,6 +389,7 @@ export const UX_PRINCIPLES = [
   "不打断人手上的事",
   "常用的好做，会丢东西的难误碰",
   "界面自己说明自己",
+  "说用户的话，不说系统的话",
 ];
 
 export function redoModal(id: string): Form {

@@ -28,6 +28,11 @@ const TRACKER_STORY_URL = process.env.TRACKER_STORY_URL ?? process.env.MEEGLE_ST
 export function meegleUrl(id: string): string | undefined {
   return TRACKER_STORY_URL && /^\d+$/.test(id) ? TRACKER_STORY_URL.replace("{id}", id) : undefined;
 }
+/** 项目链接模板，{id} 换成项目编号，例如 https://project.feishu.cn/<空间>/pro/detail/{id}；不填就不显示链接 */
+const TRACKER_PROJECT_URL = process.env.TRACKER_PROJECT_URL ?? "";
+export function meegleProjectUrl(id: string): string | undefined {
+  return TRACKER_PROJECT_URL && /^\d+$/.test(id) ? TRACKER_PROJECT_URL.replace("{id}", id) : undefined;
+}
 
 for (const d of [OUTBOX, OUTBOX_DONE, REPLIES, JOBS, JOBS_RUNNING, JOBS_DONE, RESULTS, RESULTS_DONE]) mkdirSync(d, { recursive: true });
 

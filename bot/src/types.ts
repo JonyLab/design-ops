@@ -276,6 +276,35 @@ export type State = {
   decisions?: Decision[];
   /** 设计系统待优化：每周一定时任务整理（outbox/ds_backlog-*.json），你在 Slack 过目后提进 Meegle 个人需求 */
   ds_backlog?: { batches: Record<string, DsBatch>; items: Record<string, DsItem> };
+  /** Meegle 项目（需求的「关联项目」），看板顶栏「刷新」时同步；按项目编号，读不到的保留上次的 */
+  projects?: { at: string; items: Record<string, ProjectInfo>; /** 你在上面担任角色的项目编号（含已关闭的） */ mine?: string[] };
+};
+
+/** Meegle「Project」工作项的概况（只读同步来的） */
+export type ProjectInfo = {
+  name: string;
+  /** 工作项状态，例如 In development testing */
+  status?: string;
+  /** 进行中的节点 */
+  nodes?: { name: string; since?: string }[];
+  /** 项目风险状态（Low / Medium / High risk） */
+  risk?: string;
+  /** 项目状态（正常、延期…） */
+  health?: string;
+  /** 计划上线日 YYYY-MM-DD（北京时间） */
+  go_live?: string;
+  start?: string;
+  priority?: string;
+  pm?: string[];
+  ux?: string[];
+  /** 项目下关联的需求总数 */
+  req_total?: number;
+  /** 你在这个项目上担任的角色，例如 ["UI&UX"] */
+  my_roles?: string[];
+  /** 进行中的节点里负责人有你的 */
+  my_turn?: string[];
+  /** 已关闭或已终止 */
+  ended?: boolean;
 };
 
 /** 一条设计系统待优化项（定时任务整理出来的） */
@@ -289,13 +318,32 @@ export type DsGap = {
   /** 在哪些需求、哪里出现过 */
   evidence: { source: "canvas" | "ux_check" | "tog" | "audit"; wid?: string; req?: string; text: string }[];
   priority: "P1" | "P2";
+  /** 对设计系统本身的影响（定时任务在 设计系统仓库 里查过才写） */
+  impact?: DsImpact;
+};
+export type DsImpact = {
+  /** 改哪一层：规范文档 / 组件 / 组件默认值 / 出稿构建（只影响画布） */
+  layer: "规范" | "组件" | "默认值" | "出稿构建";
+  /** 具体改哪个组件或哪份规范 */
+  where: string;
+  /** 现有代码里用到的文件数（Grep 得到），不涉及代码写 0 */
+  usages: number;
+  /** 改了会不会让现有页面的行为或样子变掉 */
+  breaking: boolean;
+  /** 推荐的最小改法：优先扩展现有组件、改默认值或构建，不新增重叠组件 */
+  approach: string;
+  /** 会带来的连锁问题：和哪些组件 / 规则重叠、要迁移什么、要谁确认 */
+  risk?: string;
 };
 export type DsBatch = {
   id: string;
   at: string;
   items: DsGap[];
-  /** 已经提过的条目这周又出现在新需求里：在原单下追加评论 */
+  /** 已经在池里或已提过的条目这周又出现在新需求里：合并出处，已建单的在原单下追加评论 */
   also?: { id: string; evidence: DsGap["evidence"] }[];
+  /** 验证生效：发布后的新稿子里不再出现（verified）/ 又出现了（regressed） */
+  verified?: string[];
+  regressed?: { id: string; evidence: DsGap["evidence"] }[];
   msg?: MsgRef;
   status: "pending" | "sent" | "skipped";
 };
@@ -305,19 +353,43 @@ export type DsItem = {
   kind: DsGap["kind"];
   detail: string;
   priority: DsGap["priority"];
+  impact?: DsImpact;
+  /** 累计的出处（回流时据此找受影响的需求） */
+  evidence: DsGap["evidence"];
   /** 出现在几个需求里 */
   hits: number;
   batch: string;
-  /** queued 建单中 / filed 已建 / failed 没建上 / dropped 你在过目时删掉的（以后不再提） */
-  status: "queued" | "filed" | "failed" | "dropped";
+  /** 最近一次在新需求里出现的时间（待办池健康度：8 周没再出现就归档） */
+  last_seen: string;
+  /**
+   * backlog 待办池（只在看板，不在 Meegle）/ queued 排进迭代、建单中 / filed 已建单 / failed 没建上 /
+   * dropped 你在过目时去掉的（以后不再提）/ archived 在池里 8 周没人动、也没再出现（再出现会回到池里）
+   */
+  status: "backlog" | "queued" | "filed" | "failed" | "dropped" | "archived";
+  /** 排进哪个迭代：current 本迭代 / next 下个迭代 */
+  plan?: "current" | "next";
   op_id?: string;
   meegle_id?: string;
   meegle_error?: string;
   at: string;
   filed_at?: string;
+  archived_at?: string;
   /** Meegle 上的当前节点（刷新时同步）：Ongoing / Finished */
   meegle_node?: string;
   meegle_node_at?: string;
+  /** Meegle 里排到的迭代（发版日 YYYY-MM-DD） */
+  iteration?: string | null;
+  /** Meegle 上第一次看到它完成的时间 */
+  done_at?: string;
+  /** 完成后提醒过「发布设计系统新版」：sent 发过提醒 / live 设计系统已经是完成之后发布的版本 */
+  done_notice?: "sent" | "live";
+  /** 设计系统发布了含这次改动的版本的时间（回流、验证生效从这里起算） */
+  live_at?: string;
+  /** 回流：受影响、还在进行中的需求 → pending 待处理 / redone 已按新组件重出 / skip 不换 */
+  backflow?: Record<string, { name: string; state: "pending" | "redone" | "skip" }>;
+  /** 验证生效：verified 发布后的新稿子不再出现 / regressed 又出现了（修了没生效） */
+  effect?: "verified" | "regressed";
+  effect_note?: string;
 };
 
 /** 进汇总的一件事。review / draft_result / answer / error 汇总时按最新状态重画卡片，其余带固定内容 */
@@ -360,7 +432,7 @@ export type MeegleOp = {
   /** 过稿通过：把这个节点点完成（有没填的必填项就不点） */
   finish_node?: { node: string };
   /** 新建一条个人需求（设计系统待优化）；有它时 work_item_id 为空，建好后评论发在新单上 */
-  create?: { name: string; description: string; priority: "P1" | "P2" };
+  create?: { name: string; description: string; priority: "P1" | "P2"; iteration: "current" | "next" };
   created_at: string;
 };
 export type MeegleOpResult = { id: string; status: "ok" | "error"; comment?: "ok" | string; schedule?: "ok" | string; handoff?: "ok" | string; finish_node?: "ok" | string; create?: "ok" | string; created_id?: string; error?: string; finished_at?: string };

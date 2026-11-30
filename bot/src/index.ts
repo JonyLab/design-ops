@@ -19,7 +19,7 @@ import { checkDraft } from "./draft-check";
 import { checkReview, reportFile } from "./review-check";
 import { kickReview, kickRunner, watchJobs } from "./runner";
 import { kickSync, type SyncResult } from "./sync";
-import { applyDsResult, applyDsSync, dsSyncItems, ingestDsBacklog, registerDs, retryDsItem } from "./ds-backlog";
+import { applyDsResult, applyDsSync, backflowFeedback, dsDoneNotice, dsSyncItems, dropDsItem, ingestDsBacklog, planDsItem, registerDs } from "./ds-backlog";
 import type { Answer, DigestItem, DraftEntry, MeegleOp, MeegleOpResult, Question, DraftJob, DraftResult, MsgRef, ReqEntry, Request, Review, ReviewEntry, State } from "./types";
 import {
   answerBlocks, draftModal, draftResultBlocks, draftStatusBlocks, errorBlocks, followupModal, isDeep, legacyDesignerBlocks,
@@ -1186,6 +1186,11 @@ function noteDraftVerdict(s: State, d: DraftEntry, human: "approve" | "redo") {
     reason: sr.reason,
   });
 }
+function latestReview(s: State, job: DraftJob): Partial<DraftJob> {
+  const rv = s.reviews![job.work_item_id]?.review;
+  if (!rv || !rv.report_path || rv.id === job.review_id) return {};
+  return { review_id: rv.id, report_path: rv.report_path, links: { ...job.links, ...rv.links } };
+}
 async function redoDraft(id: string, fb: string): Promise<string> {
   return withState(async (s) => {
     const old = s.drafts![id];
@@ -1205,6 +1210,8 @@ async function redoDraft(id: string, fb: string): Promise<string> {
       ...(canvas ? { canvas_url: canvas } : {}),
       // 换设计系统的稿子点「重出」是要改设计：去掉「只换系统、不改设计、不发分享页」的标记，否则意见会被忽略
       ...(old.job.ds_upgrade ? { ds_upgrade: undefined, no_publish: undefined, note: undefined } : {}),
+      // 出稿后预审又跑过：重出按最新的预审报告出（问题与方案、P1 都可能变了）
+      ...latestReview(s, old.job),
     });
     await announceJob(s, queueJob(s, job));
     return "已按你的意见重新排队出稿";
@@ -1318,7 +1325,7 @@ async function applySync(r: SyncResult) {
     const shadow = readShadow();
     const at = r.finished_at ?? new Date().toISOString();
     for (const [wid, x] of Object.entries(r.items ?? {})) {
-      if (applyDsSync(s, wid, x.meegle_nodes, at)) continue;
+      if (applyDsSync(s, wid, x, at)) continue;
       const it = (shadow?.items[wid] ?? {}) as Record<string, any>;
       const patch: Record<string, unknown> = {};
       if (Array.isArray(x.meegle_nodes)) Object.assign(patch, { meegle_nodes: x.meegle_nodes, meegle_nodes_at: at });
@@ -1344,8 +1351,13 @@ async function applySync(r: SyncResult) {
         };
       }
       if (x.design_done && it.await_design_done) patch.design_node_done_at = at;
+      if ("project" in x) patch.meegle_project = x.project?.id ? { id: String(x.project.id), name: String(x.project.name ?? "") } : null;
       if (Object.keys(patch).length) patchShadow(s, wid, patch);
     }
+    // 项目概况：这次读到的覆盖，读失败的保留上次的
+    if ((r.projects && Object.keys(r.projects).length) || Array.isArray(r.my_projects))
+      s.projects = { at, items: { ...(s.projects?.items ?? {}), ...(r.projects ?? {}) }, mine: Array.isArray(r.my_projects) ? r.my_projects.map(String) : s.projects?.mine };
+    await dsDoneNotice(s, dsDeps);
     await pollReviewDone(s);
   });
 }
@@ -1865,7 +1877,7 @@ async function searchPeople(q: string): Promise<Person[]> {
 
 // Tog 的代理对话：研发、产品私信提问，交给设计 agent 作答
 registerTog({ getDesigner, getDm });
-registerDs(dsDeps);
+registerDs(dsDeps, chat);
 await chat.start();
 watchJobs();
 people().catch(() => {}); // 先把同事列表拉好，转交弹框里搜得快
@@ -1963,9 +1975,34 @@ startBoard({
       }
       case "unhandoff":
         return unhandoff(arg);
-      case "ds_retry": {
-        const msg = await withState(async (s) => retryDsItem(s, arg));
+      case "ds_plan": {
+        // arg：<条目 id>|current / next；不带迭代的是「重试」，沿用上次选的
+        const [id, plan] = arg.split("|");
+        const msg = await withState(async (s) => planDsItem(s, id, plan === "current" || plan === "next" ? plan : undefined));
         kickMeegle();
+        return msg;
+      }
+      case "ds_drop":
+        return withState(async (s) => dropDsItem(s, arg));
+      case "ds_backflow":
+      case "ds_backflow_skip": {
+        const [id, wid] = arg.split("|");
+        const s0 = loadState();
+        const it = s0.ds_backlog?.items[id];
+        const bf = it?.backflow?.[wid];
+        if (!it || !bf || bf.state !== "pending") throw new Error("这条已经处理过了，刷新一下");
+        let msg = "这个需求不换了";
+        if (act === "ds_backflow") {
+          const d = latestDraft(s0, wid);
+          if (!d) throw new Error("这个需求没有能重出的稿子");
+          msg = await redoDraft(d.job.id, backflowFeedback(it));
+          if (/已经处理过/.test(msg)) throw new Error("这份稿子现在不能重出（在出稿中或已处理），出完后再点");
+        }
+        await withState(async (s) => {
+          const x = s.ds_backlog?.items[id]?.backflow?.[wid];
+          if (x) x.state = act === "ds_backflow" ? "redone" : "skip";
+        });
+        logEvent({ type: "ds_backflow", id, work_item_id: wid, action: act === "ds_backflow" ? "redo" : "skip" });
         return msg;
       }
       case "sched_review_ack": {

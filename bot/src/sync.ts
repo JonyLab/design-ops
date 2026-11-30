@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { childEnv, syncArgs } from "./claude";
 import { BASE, stamp } from "./store";
+import type { ProjectInfo } from "./types";
 
 const HOME = homedir();
 const CLAUDE = process.env.CLAUDE_BIN ?? join(HOME, ".local/bin/claude");
@@ -18,7 +19,11 @@ mkdirSync(join(DIR, "done"), { recursive: true });
 export type SyncItem = { wid: string; mid: string; watch_done: boolean };
 export type SyncResult = {
   finished_at?: string;
-  items?: Record<string, { meegle_nodes?: { name: string; since?: string }[]; iteration?: string | null; iterations?: string[]; my?: { start: string; end: string } | null; design_done?: boolean }>;
+  items?: Record<string, { meegle_nodes?: { name: string; since?: string }[]; iteration?: string | null; iterations?: string[]; my?: { start: string; end: string } | null; design_done?: boolean; project?: { id: string; name: string } | null }>;
+  /** 需求关联到的 Meegle 项目，按项目编号 */
+  projects?: Record<string, ProjectInfo>;
+  /** 你担任角色的项目编号（第 4.6 步查到的全部） */
+  my_projects?: string[];
   errors?: Record<string, string>;
 };
 

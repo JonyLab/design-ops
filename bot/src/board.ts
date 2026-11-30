@@ -7,13 +7,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { CHAT_NAME } from "./chat/name";
-import { BASE, REPLIES, isTest, loadState, meegleUrl, readShadow } from "./store";
+import { BASE, REPLIES, isTest, loadState, meegleProjectUrl, meegleUrl, readShadow } from "./store";
 import { KIND_LABEL } from "./corrections";
 import { computeAccuracy, computeAttention, computeMetrics, computeTargets, type Status, type Tile } from "./metrics";
 import { computeDelegation, DECISION_LABEL, READY_N, READY_RATE } from "./decisions";
 import { timeline } from "./timeline";
 import { syncStatus } from "./sync";
-import type { DraftEntry, MsgRef, Postpone, ReqEntry, State } from "./types";
+import { CONSOLE_DS, needsPublish, startPrompt } from "./ds-backlog";
+import type { DraftEntry, MsgRef, Postpone, ProjectInfo, ReqEntry, State } from "./types";
 import { pageState } from "./ui";
 import { splitSummary } from "./draft-todo";
 import { readOverview, type Overview } from "./overview";
@@ -106,6 +107,8 @@ type Card = {
   attach?: { url?: string; pages: number; at?: Date; shots: number; job: string; where: string };
   /** Meegle 编号（手工加的需求从 state.json 的 meegle_id 来） */
   meegleId?: string;
+  /** Meegle「关联项目」（刷新时同步进 state.json 的 meegle_project） */
+  project?: { id: string; name: string };
   /** 你定的设计排期（卡片上设置，或建议排期填进 Meegle 的） */
   mySched?: NonNullable<State["sched_writes"]>[string];
   /** Meegle 当前进行中的节点（预审任务每次运行时记下） */
@@ -841,6 +844,9 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
           const previewUrl = d.result?.preview?.url ?? d.result?.share_url ?? old?.url;
           c.attach = attachOf(d, previewUrl, !!old);
           if (old) c.extra.push("预览是上一次导出的，这一版只改了画布；要更新点「⋯ → 画布改完了，重新导出分享页」");
+          // 预审在出稿之后又跑过：稿子是按旧预审出的，提示一下（重出会自动用新预审）
+          if (r && d.job.review_id && r.id !== d.job.review_id && (parseTime(r.reviewed_at)?.getTime() ?? 0) > (created?.getTime() ?? 0))
+            c.extra.push(`预审 ${r.reviewed_at.slice(5)} 更新过，这版按旧预审出；重出会用新的`);
           if (previewUrl) c.acts.push({ label: "打开预览", href: previewUrl });
           else {
             c.acts.push(...shareBtn(s, d, c));
@@ -868,9 +874,14 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
           });
           const oldA = prevPreview(s, d);
           c.attach = attachOf(d, d.result?.preview?.url ?? d.result?.share_url ?? oldA?.url, !!oldA);
+          // Claude Design 画布：过稿中、已完成都直接摆出来（分享页是导出的快照，画布才是最新的）
+          const canvasUrl = d.result?.canvas_url ?? d.job.canvas_url;
+          if (canvasUrl)
+            c.acts.push({ label: "看画布", href: canvasUrl, tip: "打开这份稿子的 Claude Design 画布，看最新的稿子、直接调；分享页是导出时的快照，画布改完要在 ⋯ 里点「画布改完了，重新导出分享页」" });
           if (finishedAll) {
             // 过完稿只留看稿；分享页还没有的给个补的入口
             if (!c.attach.url) c.menu.push(...shareBtn(s, d, c));
+            if (canvasUrl) c.menu.push({ label: "画布改完了，重新导出分享页", act: "share", arg: d.job.id });
             if (d.passed_by === "meegle") c.hint = "Meegle「UI/UX 设计」节点走完，自动转成已完成";
             break;
           }
@@ -879,7 +890,8 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
           c.acts.push({ label: "过稿要改", dialog: "changes", arg: d.job.id }, { label: "过稿通过", dialog: "passreview", arg: d.job.id, primary: true });
           if (!c.attach.url) c.menu.push(...shareBtn(s, d, c));
           c.menu.push({ label: shared ? "再发给产品研发看" : "发给产品研发看", dialog: "sharereview", arg: d.job.id });
-          c.menu.push(...claudeBtn(d));
+          if (canvasUrl) c.menu.push({ label: "画布改完了，重新导出分享页", act: "share", arg: d.job.id });
+          else c.menu.push(...claudeBtn(d));
           break;
         }
       }
@@ -949,6 +961,7 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
     c.sched = scheduleOf(it);
     if (s.sched_writes?.[id] && ["me", "pm", "ai"].includes(c.lane)) c.mySched = s.sched_writes[id];
     if (typeof it.meegle_id === "string") c.meegleId = it.meegle_id;
+    if (it.meegle_project?.id) c.project = { id: String(it.meegle_project.id), name: String(it.meegle_project.name ?? "") };
     if (Array.isArray(it.meegle_nodes) && it.meegle_nodes.length) {
       c.nodes = it.meegle_nodes;
       c.nodesAt = it.meegle_nodes_at;
@@ -1334,6 +1347,7 @@ function triageTag(c: Card, cls = "c-tri"): string {
 }
 /** Meegle 节点名（英文）→ 中文，没收录的照原样 */
 const NODE_CN: Record<string, string> = {
+  "R&D delivery": "研发交付", "Canary rollout": "灰度发布", "Project retrospective": "项目复盘", "Project kickoff": "项目立项",
   "Design Sync": "设计同步", "UI/UX Design": "UI/UX 设计", "Design Acceptance": "设计验收",
   "Technical Solution Confirmation": "技术方案确认", "PRD Delivery": "PRD 产出", "PRD Quality Review": "PRD 质量评审",
   "Formal Requirements Review": "需求正式评审", "Server Development": "服务端开发", "Server Testing": "服务端测试",
@@ -1506,7 +1520,7 @@ function overviewHtml(c: Card): string {
 function detailHtml(c: Card): string {
   const sc = c.sched;
   const sec = (title: string, body: string) => (body ? `<section class="d-sec"><h4>${title}</h4>${body}</section>` : "");
-  const meta = [c.pm ? esc(c.pm.startsWith("产品") ? c.pm : `产品 ${c.pm}`) : "", c.nodes?.length ? `Meegle：${esc(c.nodes.map((n) => nodeCn(n.name)).join("、"))}` : "", c.prdType ? esc(c.prdType) : ""].filter(Boolean).join(" · ");
+  const meta = [c.project ? `<span class="d-proj">项目 ${esc(c.project.name)}</span>` : "", c.pm ? esc(c.pm.startsWith("产品") ? c.pm : `产品 ${c.pm}`) : "", c.nodes?.length ? `Meegle：${esc(c.nodes.map((n) => nodeCn(n.name)).join("、"))}` : "", c.prdType ? esc(c.prdType) : ""].filter(Boolean).join(" · ");
   const steps = `<ol class="d-steps">${STEPS.map((label, i) => `<li class="${i + 1 < c.step ? "done" : i + 1 === c.step ? "now" : ""}">${label}</li>`).join("")}</ol>`;
   // 本机预览命令属于稿子，不放在「现在」里挤按钮
   const preview = c.hint?.startsWith("本机预览：") ? c.hint.slice(5) : "";
@@ -1768,8 +1782,11 @@ function maskCards(cards: Card[]) {
     for (const [p, m] of pmMap) x = x.split(p).join(m);
     return x.replace(/[\w.+-]+@[\w.-]+/g, "someone@example.com");
   };
+  const projIds = [...new Set(cards.map((c) => c.project?.id).filter(Boolean) as string[])].sort();
+  const projMap = new Map(projIds.map((p, i) => [p, `示例项目 ${String.fromCharCode(65 + (i % 26))}`]));
   [...cards].sort((a, b) => a.id.localeCompare(b.id)).forEach((c, k) => {
     const demoId = `demo-${k + 1}`;
+    if (c.project) c.project = { id: c.project.id, name: projMap.get(c.project.id)! };
     const pm = c.pm ? pmMap.get(c.pm) : undefined;
     const open = c.p0.map((p, i) => ({ short: `待确认问题 ${i + 1}`, answer: p.answer ? "已答复（示例）" : undefined }));
     const pages = Number(c.desc?.match(/^出 (\d+) 页/)?.[1] ?? 0);
@@ -1897,6 +1914,89 @@ function accuracyHtml(showTest: boolean, mask: boolean): string {
 ${list}`;
 }
 
+// ---- 项目：按 Meegle「关联项目」把需求归到项目下 ----
+type PjLevel = "good" | "watch" | "bad";
+const PJ_RANK: Record<PjLevel, number> = { bad: 0, watch: 1, good: 2 };
+const PJ_LABEL: Record<PjLevel, string> = { good: "正常", watch: "关注", bad: "危险" };
+/** Meegle 风险：High → 危险，Medium → 关注；项目状态写了延期、风险也算 */
+function pjMeegleLevel(p?: ProjectInfo): PjLevel {
+  const risk = p?.risk ?? "";
+  const health = p?.health ?? "";
+  if (/high|高风险/i.test(risk) || /延期|严重|delay/i.test(health)) return "bad";
+  if (/medium|中风险/i.test(risk) || /风险|关注|risk/i.test(health)) return "watch";
+  return "good";
+}
+const designEnd = (c: Card) => c.mySched?.end ?? c.sched?.my?.end;
+/** 设计排期结束日 vs 项目上线日：晚于上线 → 危险；上线前 5 天内 → 关注 */
+function pjDesignLevel(c: Card, goLive?: string): PjLevel {
+  const end = designEnd(c);
+  if (!goLive || !end || !["me", "pm", "ai"].includes(c.lane) || dayDiff(goLive) < 0) return "good";
+  const gap = Math.round((Date.parse(goLive) - Date.parse(end)) / 86_400_000);
+  return gap < 0 ? "bad" : gap <= 5 ? "watch" : "good";
+}
+const worst = (xs: PjLevel[]): PjLevel => xs.reduce<PjLevel>((a, b) => (PJ_RANK[b] < PJ_RANK[a] ? b : a), "good");
+const PJ_LANE: Partial<Record<Lane, string>> = { me: "轮到你", pm: "等产品", ai: "AI 出稿中", later: "往后排" };
+
+function projectsView(cards: Card[]): { html: string; count: number; hot: boolean } {
+  const st = loadState().projects;
+  const info = st?.items ?? {};
+  // 你担任角色的项目：同步时查到的名单，加上概况里写了你角色的
+  const ids = new Set([...(st?.mine ?? []), ...Object.entries(info).filter(([, p]) => p.my_roles?.length).map(([id]) => id)]);
+  const reqsOf = new Map<string, Card[]>();
+  for (const c of cards) if (c.project && ["me", "pm", "ai", "done", "later"].includes(c.lane)) (reqsOf.get(c.project.id) ?? reqsOf.set(c.project.id, []).get(c.project.id)!).push(c);
+  const rows = [...ids].map((id) => {
+    const p = info[id];
+    const list = reqsOf.get(id) ?? [];
+    // 过了计划上线日还没上线（全量上线、复盘中的不算）
+    const overdue = !p?.ended && p?.go_live && dayDiff(p.go_live) < 0 && !/rolled out|retrospective/i.test(`${p.status} ${p.nodes?.map((n) => n.name).join(" ")}`) ? "watch" : "good";
+    const lv = p?.ended ? "good" : worst([pjMeegleLevel(p), overdue as PjLevel, ...list.map((c) => pjDesignLevel(c, p?.go_live))]);
+    return { id, list, p, lv, name: list[0]?.project?.name || p?.name || id };
+  });
+  if (MASK) {
+    const names = new Map([...cards].filter((c) => c.project).map((c) => [c.project!.id, c.project!.name]));
+    rows.sort((a, b) => a.id.localeCompare(b.id)).forEach((r, i) => (r.name = names.get(r.id) ?? `示例项目 ${i + 1}`));
+  }
+  const live = rows.filter((r) => !r.p?.ended);
+  const ended = rows.filter((r) => r.p?.ended);
+  const turn = (r: (typeof rows)[number]) => (r.p?.my_turn?.length ? 0 : 1);
+  live.sort((a, b) => turn(a) - turn(b) || PJ_RANK[a.lv] - PJ_RANK[b.lv] || (a.p?.go_live ?? "9999").localeCompare(b.p?.go_live ?? "9999"));
+  const reqRow = (c: Card, goLive?: string) => {
+    const end = designEnd(c);
+    const lv = pjDesignLevel(c, goLive);
+    const endTip = goLive && end ? `设计排期到 ${end}，项目 ${goLive} 上线` : "";
+    return `<li data-detail="${esc(c.id)}"><span class="lt-name">${esc(c.name)}</span><span class="lt-m${c.lane === "done" ? " lt-done" : ""}">${esc(PJ_LANE[c.lane] ?? c.status)}</span>${end && c.lane !== "done" ? `<span class="lt-info pj-end pj-${lv}"${endTip ? ` data-tip="${esc(endTip)}"` : ""}>设计到 ${esc(md(end))}${lv === "bad" ? " · 晚于上线" : ""}</span>` : ""}</li>`;
+  };
+  const order = (c: Card) => ({ me: 0, pm: 1, ai: 2, later: 3, done: 4 })[c.lane as string] ?? 5;
+  const link = (id: string) => (!MASK && /^\d+$/.test(id) && meegleProjectUrl(id) ? `<a class="pj-link" href="${esc(meegleProjectUrl(id)!)}" target="_blank" rel="noreferrer">Meegle<span class="ext">↗</span></a>` : "");
+  const roles = (p?: ProjectInfo) => (p?.my_roles?.length ? `<span class="pj-role" data-tip="你在这个项目上的角色">${esc(p.my_roles.join("、"))}</span>` : "");
+  const block = (r: (typeof rows)[number]) => {
+    const p = r.p;
+    const d = p?.go_live ? dayDiff(p.go_live) : undefined;
+    const node = p?.nodes?.length ? p.nodes.map((n) => nodeCn(n.name)).join("、") : p?.status;
+    const tip = [p?.status ? `Meegle 状态：${p.status}` : "", p?.risk ? `风险：${p.risk}` : "", p?.health ? `项目状态：${p.health}` : "", p?.start ? `开始：${p.start}` : "", p?.priority ? `优先级：${p.priority}` : "", !MASK && p?.ux?.length ? `项目 UI&UX：${p.ux.join("、")}` : ""].filter(Boolean).join("\n");
+    const pill = !p ? '<span class="pj-st pj-none" data-tip="还没从 Meegle 读到这个项目的概况，点顶栏「刷新」">未同步</span>' : `<span class="pj-st pj-${r.lv}">${PJ_LABEL[r.lv]}</span>`;
+    const facts = [
+      roles(p),
+      p?.my_turn?.length ? `<span class="pj-turn" data-tip="这些进行中的节点负责人有你">轮到你 · ${esc(p.my_turn.map(nodeCn).join("、"))}</span>` : node ? `<span class="lt-info">${esc(node)}</span>` : "",
+      p?.go_live ? `<span class="lt-info pj-live ${markCls(d!)}" data-tip="计划上线 ${esc(p.go_live)}">上线 ${esc(md(p.go_live))} · ${esc(relDay(d!))}</span>` : "",
+      !MASK && p?.pm?.length ? `<span class="lt-info">PM ${esc(p.pm.join("、"))}</span>` : "",
+      p?.req_total ? `<span class="lt-info" data-tip="项目下关联的需求">${p.req_total} 条需求</span>` : "",
+    ].join("");
+    const reqs = r.list.length ? `<ul class="sv-list">${[...r.list].sort((a, b) => order(a) - order(b)).map((c) => reqRow(c, p?.go_live)).join("")}</ul>` : "";
+    return `<div class="pj"><div class="pj-head"${tip ? ` data-tip="${esc(tip)}"` : ""}>${pill}<b class="pj-name">${esc(r.name)}</b>${facts}<span class="c-sp"></span>${link(r.id)}</div>${reqs}</div>`;
+  };
+  const synced = st?.at ? `<span class="st-range" data-tip="顶栏「刷新」时从 Meegle 同步">${esc(hm(new Date(st.at)))} 同步</span>` : "";
+  const endedHtml = ended.length
+    ? `<details class="pj-ended"><summary class="st-h">已结束<span class="st-range">${ended.length}</span></summary><ul class="sv-list">${ended
+        .map((r) => `<li><span class="lt-name">${esc(r.name)}</span>${roles(r.p)}<span class="lt-m">${esc(/terminat/i.test(r.p?.status ?? "") ? "已终止" : "已关闭")}</span><span class="c-sp"></span>${link(r.id)}</li>`)
+        .join("")}</ul></details>`
+    : "";
+  const html = `<section class="side-view projects-view"><h2 class="sv-h">项目<span>${live.length}</span></h2>
+${rows.length ? `<div class="pj-top">${synced}</div>${live.map(block).join("")}${endedHtml}` : `<p class="sv-empty">还没有项目数据，点顶栏「刷新」从 Meegle 拉你担任角色的项目。</p>`}
+</section>`;
+  return { html, count: live.length, hot: live.some((r) => r.lv === "bad" || !!r.p?.my_turn?.length) };
+}
+
 /** 页面文案里写的是「Slack」，按实际用的聊天平台换掉 */
 export function boardHtml(showTest: boolean, mask = false): string {
   return renderBoard(showTest, mask).replaceAll("Slack", CHAT_NAME);
@@ -1959,32 +2059,60 @@ function renderBoard(showTest: boolean, mask = false): string {
   const handedHtml = `<section class="side-view handed-view"><h2 class="sv-h">已转出<span>${handed.length}</span></h2>${handed.length
     ? `<ul class="sv-list">${handed.map((c) => `<li data-detail="${esc(c.id)}"><span class="lt-name">${esc(c.name)}</span><span class="lt-info">${esc(c.status)}</span><span class="lt-m">${esc((c.hint ?? "").split(" · ").slice(1).join(" · "))}</span><span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`).join("")}</ul>`
     : `<p class="sv-empty">没有转出去的需求。需要别人接手时，在卡片「⋯」里点「转给其他设计师」。</p>`}</section>`;
+  const projectsHtml0 = projectsView(cards);
   const parked = cards.filter((c) => c.lane === "parked");
   const parkedHtml = `<section class="side-view parked-view"><h2 class="sv-h">不需要设计<span>${parked.length}</span></h2>${parked.length
     ? `<ul class="sv-list">${parked.map((c) => `<li data-detail="${esc(c.id)}"><span class="lt-name">${esc(c.name)}</span><span class="c-sp"></span>${c.acts.map((b) => btnHtml(b)).join("")}</li>`).join("")}</ul>`
     : `<p class="sv-empty">没有标记为不需要设计的需求。</p>`}</section>`;
 
-  // 设计系统待优化：每周一整理、你在 Slack 过目后提进 Meegle 的个人需求
+  // 设计系统待优化：待办池 → 排进迭代（这时才建 Meegle 单）→ 开工 → 发布生效 → 回流 → 验证生效
   const ds = loadState().ds_backlog;
-  const dsItems = Object.values(ds?.items ?? {}).filter((x) => x.status !== "dropped").sort((a, b) => b.at.localeCompare(a.at));
+  const dsAll = Object.values(ds?.items ?? {});
   const dsPending = Object.values(ds?.batches ?? {}).filter((b) => b.status === "pending" && b.items.length).sort((a, b) => b.at.localeCompare(a.at))[0];
-  const dsDone = (x: (typeof dsItems)[number]) => x.status === "filed" && /finish|完成|done/i.test(x.meegle_node ?? "");
-  const dsOpen = dsItems.filter((x) => !dsDone(x)).length;
-  const dsState = (x: (typeof dsItems)[number]) =>
-    x.status === "queued"
-      ? `<span class="lt-m lt-queued"><i class="spin" aria-hidden="true"></i>建单中</span>`
-      : x.status === "failed"
-        ? `<span class="lt-m lt-failed" data-tip="${esc(x.meegle_error ?? "")}">没建上</span>${btnHtml({ label: "重试", act: "ds_retry", arg: x.id, tip: "重新排队建单" })}`
-        : dsDone(x)
-          ? `<span class="lt-m lt-done">已完成</span>`
-          : `<span class="lt-m"${x.meegle_node_at ? ` data-tip="${esc(`Meegle 同步于 ${x.meegle_node_at.slice(5, 16).replace("T", " ")}`)}"` : ""}>进行中</span>`;
+  const dsWeeks = (iso: string) => Math.floor((Date.now() - Date.parse(iso)) / (7 * 86400_000));
+  const dsPool = dsAll.filter((x) => x.status === "backlog").sort((a, b) => b.hits - a.hits || a.at.localeCompare(b.at));
+  const dsBf = (x: (typeof dsAll)[number]) => Object.entries(x.backflow ?? {}).filter(([, v]) => v.state === "pending");
+  const dsWork = dsAll
+    .filter((x) => ["queued", "failed", "filed"].includes(x.status) && !(x.live_at && !dsBf(x).length && x.effect !== "regressed"))
+    .sort((a, b) => (b.filed_at ?? b.at).localeCompare(a.filed_at ?? a.at));
+  const dsLive = dsAll.filter((x) => x.live_at && !dsBf(x).length && x.effect !== "regressed");
+  const dsOpen = dsWork.length;
+  const dsMeta = (x: (typeof dsAll)[number]) =>
+    `<span class="lt-info" data-tip="${esc([x.detail, x.impact ? `影响：${x.impact.layer} · ${x.impact.where}${x.impact.usages ? ` · 现有 ${x.impact.usages} 处` : ""}${x.impact.breaking ? " · 会改变现有页面" : ""}\n建议：${x.impact.approach}` : ""].filter(Boolean).join("\n"))}">${esc(x.kind)} · ${esc(x.priority)} · ${x.hits} 个需求${x.impact?.breaking ? " · ⚠️ 改现有页面" : ""}</span>`;
+  const claudeBtn = (x: (typeof dsAll)[number], what: "design" | "code") =>
+    btnHtml({ label: what === "design" ? "出组件方案" : "改代码", href: `claude://code/new?folder=${encodeURIComponent(CONSOLE_DS)}&q=${encodeURIComponent(startPrompt(x, what))}`, tip: what === "design" ? "在 设计系统仓库 开一个 Claude 对话，先用 Claude Design 出组件方案，不改代码" : "在 设计系统仓库 开一个 Claude 对话改代码，带好影响评估和要改的地方" });
+  const dsStep = (x: (typeof dsAll)[number]) => {
+    if (x.status === "queued") return `<span class="lt-m lt-queued"><i class="spin" aria-hidden="true"></i>建单中</span>`;
+    if (x.status === "failed") return `<span class="lt-m lt-failed" data-tip="${esc(x.meegle_error ?? "")}">没建上</span>${btnHtml({ label: "重试", act: "ds_plan", arg: x.id, tip: "按上次选的迭代重新建单" })}`;
+    if (x.effect === "regressed") return `<span class="lt-m lt-failed" data-tip="${esc(x.effect_note ?? "")}">修了没生效</span>${claudeBtn(x, "code")}`;
+    if (x.live_at) return `<span class="lt-m lt-done">已生效</span>`;
+    if (needsPublish(x)) return `<span class="lt-m lt-failed" data-tip="Meegle 已完成，但出稿用的设计系统还没发新版；同步 Claude Design 里的设计系统、重新部署机器人后才生效">待发布设计系统</span>`;
+    const it = x.iteration ? `${md(x.iteration)} 迭代` : x.plan === "current" ? "本迭代" : "下个迭代";
+    return `<span class="lt-m">${esc(it)} · 进行中</span>${x.kind === "缺组件" || x.kind === "不合理" ? claudeBtn(x, "design") : ""}${claudeBtn(x, "code")}`;
+  };
+  const meegleBtn = (x: (typeof dsAll)[number]) => (x.meegle_id ? btnHtml({ label: "Meegle", href: `https://project.feishu.cn/<your-space>/story/detail/${encodeURIComponent(x.meegle_id)}` }) : "");
+  const workHtml = dsWork
+    .map((x) => {
+      const bf = dsBf(x)
+        .map(([wid, v]) => `<li class="ds-bf"><span class="lt-info">↳ ${esc(v.name)}</span><span class="c-sp"></span>${btnHtml({ label: "换新组件重出", act: "ds_backflow", arg: `${x.id}|${wid}`, primary: true, confirm: `「${v.name}」按新组件重出？只换掉之前手拼的那部分，其他设计不动。`, tip: "这个需求的稿子之前手拼过它，换成设计系统里的" })}${btnHtml({ label: "不换", act: "ds_backflow_skip", arg: `${x.id}|${wid}` })}</li>`)
+        .join("");
+      return `<li><span class="lt-name">${esc(x.title)}</span>${dsMeta(x)}${dsStep(x)}<span class="c-sp"></span>${meegleBtn(x)}</li>${bf}`;
+    })
+    .join("");
+  const poolHtml = dsPool
+    .map(
+      (x) =>
+        `<li><span class="lt-name">${esc(x.title)}</span>${dsMeta(x)}<span class="lt-m"${dsWeeks(x.at) >= 4 ? ' data-tip="8 周没再出现会自动归档"' : ""}>等了 ${dsWeeks(x.at)} 周</span><span class="c-sp"></span>${btnHtml({ label: "排进下个迭代", act: "ds_plan", arg: `${x.id}|next`, primary: true, confirm: `「${x.title}」排进下个迭代？会在 Meegle 建你名下的个人需求。` })}${btnHtml({ label: "本迭代", act: "ds_plan", arg: `${x.id}|current`, confirm: `「${x.title}」排进本迭代？会在 Meegle 建你名下的个人需求。` })}${btnHtml({ label: "移出", act: "ds_drop", arg: x.id, confirm: `「${x.title}」移出待办池？以后不再提。` })}</li>`,
+    )
+    .join("");
   const dsHtml = `<section class="side-view ds-view"><h2 class="sv-h">设计系统待优化<span>${dsOpen}</span></h2>
-${dsPending ? `<div class="rv-nudge"><span class="rv-t">${esc(dsPending.id)} · ${dsPending.items.length} 条待过目</span><span class="c-sp"></span>${dsPending.msg ? btnHtml({ label: "去 Slack 过目", href: `/go?c=${encodeURIComponent(dsPending.msg.channel)}&t=${encodeURIComponent(dsPending.msg.ts)}`, primary: true, tip: "预览里可改标题、说明，去掉的不再提" }) : ""}</div>` : ""}
-${dsItems.length
-    ? `<ul class="sv-list">${dsItems
-        .map((x) => `<li><span class="lt-name">${esc(x.title)}</span><span class="lt-info" data-tip="${esc(x.detail)}">${esc(x.kind)} · ${esc(x.priority)} · ${x.hits} 个需求</span>${dsState(x)}<span class="c-sp"></span>${x.meegle_id ? btnHtml({ label: "Meegle", href: `https://project.feishu.cn/<your-space>/story/detail/${encodeURIComponent(x.meegle_id)}` }) : ""}</li>`)
-        .join("")}</ul>`
-    : `<p class="sv-empty">还没有提过。每周一上午整理，Slack 里过目后提进 Meegle。</p>`}</section>`;
+${dsPending ? `<div class="rv-nudge"><span class="rv-t">${esc(dsPending.id)} · ${dsPending.items.length} 条待过目</span><span class="c-sp"></span>${dsPending.msg ? btnHtml({ label: "去 Slack 过目", href: `/go?c=${encodeURIComponent(dsPending.msg.channel)}&t=${encodeURIComponent(dsPending.msg.ts)}`, primary: true, tip: "改标题、说明，去掉的以后不再提；确认后进待办池" }) : ""}</div>` : ""}
+<h3 class="st-h">进行中<span class="st-range">${dsWork.length}</span></h3>
+${dsWork.length ? `<ul class="sv-list">${workHtml}</ul>` : `<p class="sv-empty">没有排进迭代的。</p>`}
+<h3 class="st-h">待办池<span class="st-range">${dsPool.length}${dsPool.length ? ` · 最久 ${Math.max(...dsPool.map((x) => dsWeeks(x.at)))} 周` : ""}</span></h3>
+${dsPool.length ? `<ul class="sv-list">${poolHtml}</ul>` : `<p class="sv-empty">池子是空的。每周一整理，Slack 里过目后进这里。</p>`}
+${dsLive.length ? `<h3 class="st-h">已生效<span class="st-range">${dsLive.length}</span></h3><ul class="sv-list">${dsLive.map((x) => `<li><span class="lt-name">${esc(x.title)}</span>${dsMeta(x)}<span class="lt-m lt-done"${x.effect_note ? ` data-tip="${esc(x.effect_note)}"` : ""}>${x.effect === "verified" ? "确认生效" : "已发布"}</span><span class="c-sp"></span>${meegleBtn(x)}</li>`).join("")}</ul>` : ""}
+</section>`;
 
   // 流水线指标：都是汇总数字，不带需求名，脱敏时照常显示
   const mt = computeMetrics(showTest);
@@ -2078,6 +2206,7 @@ ${ganttHtml}
 <a href="#all" data-route="all">${ICO('<rect x="3.5" y="4" width="5" height="16" rx="1.5"/><rect x="10.5" y="4" width="5" height="11" rx="1.5"/><rect x="17.5" y="4" width="3" height="7" rx="1.2"/>')}<span class="n-label">需求工作台</span>${n("me") ? `<span class="n-count hot" data-tip="轮到你 ${n("me")} 条">${n("me")}</span>` : ""}<span class="n-count">${total}</span></a>
 <p class="nav-h">规划</p>
 ${navItem("schedule", ICO('<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>'), "迭代排期", rows.length)}
+${navItem("projects", ICO('<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/><path d="M8 14h8"/>'), "项目", projectsHtml0.count, projectsHtml0.hot)}
 ${navItem("later", ICO('<path d="M4 12a8 8 0 1 0 2.3-5.6"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/>'), "已往后排", later.length)}
 ${navItem("parked", laneIcon("parked", "n-ico"), "不需要设计", parked.length)}
 ${navItem("ds", ICO('<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><path d="M17 13.5v7M13.5 17h7"/>'), "设计系统待优化", dsOpen, !!dsPending)}
@@ -2116,7 +2245,7 @@ ${weekly ? `<a href="${esc(weekly)}" target="_blank" rel="noreferrer" class="n-e
     </div>
   </header>
   <main id="board">${lanes}${tableHtml}</main>
-  <div id="parked">${laterHtml}${parkedHtml}${handedHtml}${dsHtml}${statsHtml}</div>
+  <div id="parked">${projectsHtml0.html}${laterHtml}${parkedHtml}${handedHtml}${dsHtml}${statsHtml}</div>
   <p class="foot">开始出稿、发给产品这类要勾选和改问题的操作，按钮会跳到 Slack「设计助手」机器人的那条消息里做。网页上点的和 Slack 里点的是同一套逻辑，两边状态一致。</p>
 </div>
 </div>
@@ -2262,7 +2391,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#open-leave"))
 // 决策流程图（侧栏刷新会被替换，用事件委托）
 document.addEventListener("click", (e) => { if (e.target.closest("#open-flow")) $("#flow").showModal(); });
 // 视图：#all 全部 / #me #pm #ai #done 单列 / #schedule 迭代排期 / #later 已往后排 / #parked 不需要设计
-const ROUTES = { all: "需求工作台", schedule: "迭代排期", later: "已往后排", parked: "不需要设计", handed: "已转出", ds: "设计系统待优化", stats: "流水线指标" };
+const ROUTES = { all: "需求工作台", schedule: "迭代排期", projects: "项目", later: "已往后排", parked: "不需要设计", handed: "已转出", ds: "设计系统待优化", stats: "流水线指标" };
 const LANES_F = ["all", "me", "pm", "ai", "done"];
 let laneF = "all", iterF = "";
 try { laneF = localStorage.getItem("lane-f") || "all"; iterF = localStorage.getItem("iter-f") || ""; } catch {}
@@ -3224,9 +3353,9 @@ background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10p
 #parked{display:none}
 .main[data-route="schedule"] .shell{display:none}
 .main[data-route="schedule"] .sched-view{display:block}
-.main[data-route="later"] #board,.main[data-route="parked"] #board,.main[data-route="handed"] #board,.main[data-route="ds"] #board,.main[data-route="stats"] #board{display:none}
-.main[data-route="later"] #parked,.main[data-route="parked"] #parked,.main[data-route="handed"] #parked,.main[data-route="ds"] #parked,.main[data-route="stats"] #parked{display:block}
-.main[data-route="later"] .later-view,.main[data-route="parked"] .parked-view,.main[data-route="handed"] .handed-view,.main[data-route="ds"] .ds-view,.main[data-route="stats"] .stats-view{display:block}
+.main[data-route="projects"] #board,.main[data-route="later"] #board,.main[data-route="parked"] #board,.main[data-route="handed"] #board,.main[data-route="ds"] #board,.main[data-route="stats"] #board{display:none}
+.main[data-route="projects"] #parked,.main[data-route="later"] #parked,.main[data-route="parked"] #parked,.main[data-route="handed"] #parked,.main[data-route="ds"] #parked,.main[data-route="stats"] #parked{display:block}
+.main[data-route="projects"] .projects-view,.main[data-route="later"] .later-view,.main[data-route="parked"] .parked-view,.main[data-route="handed"] .handed-view,.main[data-route="ds"] .ds-view,.main[data-route="stats"] .stats-view{display:block}
 .st-scope{margin:0 0 14px;color:var(--sub);font-size:13px}
 .st-h[data-tip]{cursor:help}.st-range{margin-left:8px;font-size:12px;font-weight:400;color:var(--faint)}
 .stats-view .st-h:not(.st-h-big){margin-bottom:12px}.stats-view .st-h-big + .st-grid,.stats-view .st-h-top + .st-grid{margin-top:12px}
@@ -3425,7 +3554,21 @@ background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10p
 .sv-list{list-style:none;margin:0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:14px}
 .sv-list li{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:12px 16px;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
 .sv-list li:last-child{border-bottom:0}
+.sv-list li.ds-bf{padding:8px 16px 8px 32px;background:color-mix(in srgb,var(--ink) 2%,transparent)}
 .sv-list li[data-detail]{cursor:pointer}.sv-list li[data-detail]:hover{background:color-mix(in srgb,var(--ink) 3%,transparent)}
+.pj{margin:0 0 18px}
+.pj-top{display:flex;justify-content:flex-end;margin:0 0 8px;font-size:12px;color:var(--faint)}
+.pj-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:0 4px 8px}
+.pj-name{font-size:14.5px;font-weight:600;color:var(--ink)}
+.pj-st{font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:6px}
+.pj-st.pj-none{background:var(--mute-bg);color:var(--mute)}.pj-st.pj-good{background:var(--ok-bg);color:var(--ok)}.pj-st.pj-watch{background:var(--warn-bg);color:var(--warn)}.pj-st.pj-bad{background:var(--danger-bg);color:var(--danger)}
+.pj-live.soon,.pj-live.today{color:var(--warn);font-weight:600}.pj-live.past{color:var(--faint)}
+.pj-end.pj-watch{color:var(--warn)}.pj-end.pj-bad{color:var(--danger);font-weight:600}
+.pj-role{font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:6px;background:var(--accent-bg);color:var(--accent)}
+.pj-turn{font-size:12px;font-weight:600;color:var(--warn)}
+.pj-ended{margin-top:8px}.pj-ended summary{cursor:pointer;list-style:none}.pj-ended summary::-webkit-details-marker{display:none}
+.pj-link{font-size:12.5px;color:var(--sub);text-decoration:none}.pj-link:hover{color:var(--ink)}
+.d-proj{color:var(--ink)}
 .sv-empty{padding:40px 16px;text-align:center;color:var(--faint);font-size:13.5px;background:var(--card);border:1px dashed var(--line);border-radius:14px;margin:0}
 .foot{margin-top:24px}
 @media (max-width:900px){
