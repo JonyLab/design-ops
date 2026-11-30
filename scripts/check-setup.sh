@@ -17,7 +17,7 @@ expand() { print -r -- "${1/#\~/$HOME}"; }
 # ---------- 1. 配置文件 ----------
 head_ "1. 配置文件 config.env"
 if [[ ! -f $CFG ]]; then
-  miss "还没有 config.env" "cp config.example.env config.env，再按里面的注释填"
+  miss "还没有 config.env" "cp config.example.env config.env，再按里面的注释填：$ROOT/config.example.env"
 else
   ok "config.env 存在"
   set -a; source "$CFG"; set +a
@@ -54,19 +54,19 @@ head_ "2. 命令行工具"
 tool() { # 命令 用途 怎么装
   if command -v "$1" >/dev/null 2>&1; then ok "$1（$2）"; else miss "找不到 $1（$2）" "$3"; fi
 }
-tool bun "跑机器人和看板" "https://bun.sh"
+tool bun "跑机器人和看板" "安装：https://bun.sh"
 CLAUDE="${CLAUDE_BIN:-$HOME/.local/bin/claude}"
 if [[ -x $CLAUDE ]]; then
   ok "claude 命令行（$CLAUDE）：机器人用它答问、回写 Meegle、同步状态"
   print "      → 确认已登录：在终端跑一次 claude，能正常对话就行"
 else
-  miss "找不到 claude 命令行（$CLAUDE）" "装 Claude Code 命令行并登录；装在别处就在 config.env 写 CLAUDE_BIN=路径"
+  miss "找不到 claude 命令行（$CLAUDE）" "安装并登录：https://docs.claude.com/en/docs/claude-code/setup ；装在别处就在 config.env 写 CLAUDE_BIN=路径"
 fi
 if [[ ${LEDGER:-feishu-base} == feishu-base || ${CHAT:-} == feishu ]]; then
   if command -v lark-cli >/dev/null 2>&1; then
     if lark-cli auth status >/dev/null 2>&1; then ok "lark-cli 已登录（读 PRD、写文档和台账）"; else miss "lark-cli 没登录" "lark-cli auth login"; fi
   else
-    miss "找不到 lark-cli（读 PRD、写文档和台账）" "装飞书命令行工具，或在 config.env 设 LEDGER=none"
+    miss "找不到 lark-cli（读 PRD、写文档和台账）" "安装：https://github.com/larksuite/cli ，或在 config.env 设 LEDGER=none"
   fi
 fi
 DATA="${PRD_REVIEW_DIR:-$HOME/Library/Application Support/prd-review-shadow}"
@@ -83,9 +83,14 @@ head_ "3. 凭证（钥匙串）"
 key() { # 名称 用途
   if security find-generic-password -s "$1" >/dev/null 2>&1; then ok "$1（$2）"; else miss "钥匙串里没有 $1（$2）" "security add-generic-password -s $1 -a \"\$USER\" -w"; fi
 }
+b0=$bad
 case ${CHAT:-slack} in
-  feishu|lark) key prd-review-feishu-app-id "飞书应用 App ID"; key prd-review-feishu-app-secret "飞书应用 App Secret" ;;
-  *) key prd-review-bot-token "Slack Bot token，xoxb-"; key prd-review-app-token "Slack App-level token，xapp-" ;;
+  feishu|lark)
+    key prd-review-feishu-app-id "飞书应用 App ID"; key prd-review-feishu-app-secret "飞书应用 App Secret"
+    (( bad > b0 )) && print "      → 在开发者后台「凭证与基础信息」里找：https://open.feishu.cn/app （Lark：https://open.larksuite.com/app）；步骤见 $ROOT/docs/feishu-setup.md" ;;
+  *)
+    key prd-review-bot-token "Slack Bot token，xoxb-"; key prd-review-app-token "Slack App-level token，xapp-"
+    (( bad > b0 )) && print "      → 还没建 App：https://api.slack.com/apps?new_app=1 → From a manifest，粘贴 $ROOT/bot/slack-manifest.json；已建好的在 https://api.slack.com/apps 里找 token" ;;
 esac
 
 # ---------- 4. 预审规则 ----------
@@ -93,7 +98,7 @@ head_ "4. 预审规则"
 if [[ -n ${DESIGN_REPO:-} && -f $(expand "$DESIGN_REPO")/.claude/skills/prd-review/SKILL.md ]]; then
   ok "prd-review 已放进设计系统仓库"
 else
-  miss "设计系统仓库里没有 .claude/skills/prd-review/" "把 skills/prd-review/ 拷过去，再按团队规范改检查清单"
+  miss "设计系统仓库里没有 .claude/skills/prd-review/" "把 $ROOT/skills/prd-review/ 拷过去，再按团队规范改检查清单"
 fi
 
 # ---------- 5. 定时任务 ----------
@@ -103,7 +108,7 @@ FILL=("<project_key>" "<你的 Meegle 空间 project_key>" "<你的飞书 open_i
 task() { # 任务名 用途 必需?
   local f="$TASKS/$1/SKILL.md"
   if [[ ! -f $f ]]; then
-    if [[ $3 == need ]]; then miss "还没建定时任务 $1（$2）" "在 Claude 应用里新建，内容用 scheduled-task/$1.md"; else opt "没建定时任务 $1（$2，可选）" "要用就照 scheduled-task/$1.md 建"; fi
+    if [[ $3 == need ]]; then miss "还没建定时任务 $1（$2）" "在 Claude 应用侧边栏「已计划」里新建，内容用 $ROOT/scheduled-task/$1.md"; else opt "没建定时任务 $1（$2，可选）" "要用就照 $ROOT/scheduled-task/$1.md 建"; fi
     return
   fi
   local left=() p
@@ -117,7 +122,7 @@ task() { # 任务名 用途 必需?
     [[ ! -e $(expand "$q") ]] && paths+=("$q")
   done
   if (( ${#left} == 0 && ${#paths} == 0 )); then ok "$1（$2）"; return; fi
-  (( ${#left} )) && miss "$1 里还有没换的占位：${(j:、:)left}" "改 $f"
+  (( ${#left} )) && miss "$1 里还有没换的占位：${(j:、:)left}" "改 $f（每个占位去哪查，见 README「上手」的占位表）"
   (( ${#paths} )) && miss "$1 里这些路径在本机不存在：${(j:、:)paths}" "换成你的实际路径（改 $f）"
 }
 need_link=0
@@ -131,7 +136,7 @@ fi
 
 # ---------- 6. 机器人和看板 ----------
 head_ "6. 机器人和看板"
-if launchctl list 2>/dev/null | grep -q prd-review-bot; then ok "机器人在后台运行"; else miss "机器人没在运行" "scripts/deploy-bot.sh"; fi
+if launchctl list 2>/dev/null | grep -q prd-review-bot; then ok "机器人在后台运行"; else miss "机器人没在运行" "$ROOT/scripts/deploy-bot.sh"; fi
 PORT=${BOARD_PORT:-4317}
 if curl -s -o /dev/null -m 3 "http://localhost:$PORT/"; then ok "看板能打开：http://localhost:$PORT"; else miss "看板打不开（http://localhost:$PORT）" "先让机器人跑起来；日志看 ~/Library/Logs/prd-review-bot.log"; fi
 

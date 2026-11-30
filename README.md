@@ -87,14 +87,14 @@ scripts/check-setup.sh
 
 | # | 做什么 | 在哪 | 做完的样子 |
 | --- | --- | --- | --- |
-| 1 | 装好 [Bun](https://bun.sh)、Claude 桌面应用、Claude Code 命令行（`claude`，要登录）、飞书命令行 `lark-cli`（`lark-cli auth login`）；Claude 应用里连上 Meegle（飞书项目）MCP | 本机 | 自检「命令行工具」全绿 |
-| 2 | `cp config.example.env config.env`，填 `CHAT`、`DESIGNER_EMAIL`、`DESIGN_REPO`、`TRACKER_STORY_URL`、`MEEGLE_PROJECT_KEY` | `config.env` | 自检「配置文件」必需项全绿 |
-| 3 | 建聊天机器人：飞书照 [docs/feishu-setup.md](docs/feishu-setup.md)；Slack 用 `bot/slack-manifest.json` 建 App、开 Socket Mode，把凭证存进钥匙串（命令见下） | 飞书 / Slack 后台、钥匙串 | 自检「凭证」全绿 |
-| 4 | 把 `skills/prd-review/` 拷到设计系统仓库的 `.claude/skills/prd-review/`，按团队的设计规范改检查清单 | 设计系统仓库 | 自检「预审规则」绿 |
-| 5 | 在 Claude 应用里新建定时任务 `prd-review-shadow`（预审）和 `ai-draft-runner`（AI 出稿），内容用 `scheduled-task/` 下同名文件；把下表里的占位和 `~/Projects/...` 路径换成你的 | Claude 应用 → 侧边栏「已计划」 | 自检「定时任务」全绿 |
-| 6 | `cd bot && bun install`，然后 `scripts/deploy-bot.sh` 部署机器人（部署前会自动跑类型检查） | 本机 | 自检「机器人和看板」全绿，看板在 <http://localhost:4317> |
+| 1 | 装好 [Bun](https://bun.sh)、[Claude 桌面应用](https://claude.ai/download)、[Claude Code 命令行](https://docs.claude.com/en/docs/claude-code/setup)（`claude`，要登录）、[飞书命令行 lark-cli](https://github.com/larksuite/cli)（装完 `lark-cli auth login`）；Claude 应用里连上 Meegle（飞书项目）MCP（[@lark-project/meegle](https://www.npmjs.com/package/@lark-project/meegle)） | 本机 | 自检「命令行工具」全绿 |
+| 2 | `cp config.example.env config.env`，填 `CHAT`、`DESIGNER_EMAIL`、`DESIGN_REPO`、`TRACKER_STORY_URL`、`MEEGLE_PROJECT_KEY`（每项的说明在 [config.example.env](config.example.env) 里） | `config.env` | 自检「配置文件」必需项全绿 |
+| 3 | 建聊天机器人：飞书照 [docs/feishu-setup.md](docs/feishu-setup.md)（[飞书开发者后台](https://open.feishu.cn/app)，国际版 [Lark](https://open.larksuite.com/app)）；Slack 点 [新建 App](https://api.slack.com/apps?new_app=1) → 「From a manifest」，粘贴 [bot/slack-manifest.json](bot/slack-manifest.json)，再在 App 设置里生成 App-level token。凭证存进钥匙串（命令见下） | 飞书 / Slack 后台、钥匙串 | 自检「凭证」全绿 |
+| 4 | 把 [skills/prd-review/](skills/prd-review/) 拷到设计系统仓库的 `.claude/skills/prd-review/`，按团队的设计规范改检查清单（[checklist.md](skills/prd-review/references/checklist.md)、[systems.md](skills/prd-review/references/systems.md)） | 设计系统仓库 | 自检「预审规则」绿 |
+| 5 | 在 Claude 应用里新建定时任务 `prd-review-shadow`（预审）和 `ai-draft-runner`（AI 出稿），内容分别用 [scheduled-task/prd-review-shadow.md](scheduled-task/prd-review-shadow.md) 和 [scheduled-task/ai-draft-runner.md](scheduled-task/ai-draft-runner.md)；把下表里的占位和 `~/Projects/...` 路径换成你的 | Claude 应用 → 侧边栏「已计划」 | 自检「定时任务」全绿 |
+| 6 | `cd bot && bun install`，然后 [scripts/deploy-bot.sh](scripts/deploy-bot.sh) 部署机器人（部署前会自动跑类型检查） | 本机 | 自检「机器人和看板」全绿，看板在 <http://localhost:4317> |
 
-Slack 凭证（飞书的见 feishu-setup.md）：
+Slack 凭证（在 [Slack App 后台](https://api.slack.com/apps) 选你的 App：Bot token 在「OAuth & Permissions」，App-level token 在「Basic Information → App-Level Tokens」；飞书的见 [feishu-setup.md](docs/feishu-setup.md#5-本机配置)）：
 
 ```bash
 security add-generic-password -s prd-review-bot-token -a "$USER" -w
@@ -111,8 +111,8 @@ security add-generic-password -s prd-review-app-token -a "$USER" -w
 | `<project_key>`、`<你的 Meegle 空间 project_key>` | prd-review-shadow | Meegle 空间设置（和 config.env 的 `MEEGLE_PROJECT_KEY` 同一个值） |
 | `<你的飞书 open_id>` | prd-review-shadow | `lark-cli contact +get-user`（不带参数就是查自己） |
 | `<业务线 A>`、`<业务线 B>` | prd-review-shadow | 你们团队的业务线名，和 `skills/prd-review/references/systems.md` 对齐 |
-| `<你的设计系统 Artifact 链接>`、`<参照样板画布链接>`、`<Claude Design 里 Design 类型的 type_url>` | ai-draft-runner | Claude Design：设计系统、你做过的一张样板画布、Design 类型的链接 |
-| `<你的 Figma 组件库 fileKey>` | ai-draft-runner | APP 组件库的 Figma 链接里 `/design/` 后面那段 |
+| `<你的设计系统 Artifact 链接>`、`<参照样板画布链接>`、`<Claude Design 里 Design 类型的 type_url>` | ai-draft-runner | [Claude Design](https://claude.ai)：设计系统、你做过的一张样板画布、Design 类型的链接（打开后复制浏览器地址栏） |
+| `<你的 Figma 组件库 fileKey>` | ai-draft-runner | 在 [Figma](https://www.figma.com) 打开 APP 组件库，链接里 `/design/` 后面那段 |
 
 机器人自己用的提示词（`bot/prompts/`）里的 Meegle 占位**不用改文件**：在 `config.env` 里填 `MEEGLE_*`，机器人读提示词时自动替换。
 
@@ -128,12 +128,12 @@ ln -s "$HOME/Library/Application Support/prd-review-shadow" ~/Documents/prd-revi
 | --- | --- |
 | 看板「转给其他设计师」时一并改 Meegle 角色 | `MEEGLE_DESIGNER_ROLE` |
 | 看板「项目」页 | `MEEGLE_PROJECT_TYPE`、`MEEGLE_FIELD_LINKED_PROJECT`、`MEEGLE_PROJECT_FIELDS`、`TRACKER_PROJECT_URL` |
-| AI 出稿发布说明页和可操作 demo | `SHARE_BASE_URL`、`SHARE_UPLOAD_URL`（`scripts/share-upload.sh` 按你的分享平台改） |
-| Tog 答问（研发、产品私信 Tog 问设计问题） | Slack 加 `im:history`、`assistant:write` 并订阅 `message.im`（manifest 里已写）；飞书订阅「接收消息」事件；`DS_SKILL_DIR` 指向设计系统规范，让 Tog 能照规范答 |
-| 设计系统待优化周整理 | 定时任务 `ds-backlog-weekly`（`scheduled-task/ds-backlog-weekly.md`）；排进迭代建单要 `MEEGLE_PERSONAL_TEMPLATE` |
-| 台账写飞书多维表格 | 建一张多维表格（字段见 `scheduled-task/prd-review-shadow.md` 第 5.5 步），把 `{"ledger": {"base_token": "…", "table": "…", "url": "…"}}` 写进运行数据 `state.json` 顶层；不用就在 config.env 设 `LEDGER=none` |
+| AI 出稿发布说明页和可操作 demo | `SHARE_BASE_URL`、`SHARE_UPLOAD_URL`（[scripts/share-upload.sh](scripts/share-upload.sh) 按你的分享平台改） |
+| Tog 答问（研发、产品私信 Tog 问设计问题） | Slack 加 `im:history`、`assistant:write` 并订阅 `message.im`（[manifest](bot/slack-manifest.json) 里已写）；飞书订阅「接收消息」事件（[feishu-setup.md](docs/feishu-setup.md#3-配回调) 第 3 步）；`DS_SKILL_DIR` 指向设计系统规范，让 Tog 能照规范答 |
+| 设计系统待优化周整理 | 定时任务 `ds-backlog-weekly`（[scheduled-task/ds-backlog-weekly.md](scheduled-task/ds-backlog-weekly.md)）；排进迭代建单要 `MEEGLE_PERSONAL_TEMPLATE` |
+| 台账写飞书多维表格 | 建一张多维表格（字段见 [prd-review-shadow.md](scheduled-task/prd-review-shadow.md) 第 5.5 步），把 `{"ledger": {"base_token": "…", "table": "…", "url": "…"}}` 写进运行数据 `state.json` 顶层；不用就在 config.env 设 `LEDGER=none` |
 
-自检全绿以后，日常怎么用看 [操作说明.md](操作说明.md)。
+自检全绿以后，日常怎么用看 [操作说明.md](操作说明.md)；接钉钉、企业微信、Notion、Jira 等看 [docs/adapters.md](docs/adapters.md)。
 
 ## 运行数据（不在仓库里）
 
