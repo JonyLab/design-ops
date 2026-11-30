@@ -23,15 +23,15 @@ wid 以 `ds:` 开头的是设计系统待优化的个人需求（不是设计需
 2. **当前节点**：先跑一次
    `SELECT `work_item_id`, `name`, in_progress_nodes_name() FROM `<project_key>`.`story` WHERE array_contains(`__UI & UX`, current_login_user()) AND in_progress_nodes_name() is not null LIMIT 50`
    （超过 50 条按工具说明翻页）。清单里的需求在结果里的，取它的「Ongoing node」列表，记成 `[{"name": 节点名, "since": 开始时间 ISO}]`。不在结果里的，下一步从 get_workitem_brief 里取当前进行中的节点；都读不到就写空数组 []。
-3. **迭代、设计排期和关联项目**：清单里每条调 get_workitem_brief（work_item_id = mid，fields 传 ["planning_sprint", "<关联项目字段 key>"]），取：
+3. **迭代、设计排期和关联项目**：清单里每条调 get_workitem_brief（work_item_id = mid，fields 传 ["planning_sprint", "<关联项目字段 key>"]；关联项目字段还是尖括号占位、没配置时只传 planning_sprint，project 不写），取：
    - 「Planned iteration」：全部迭代的日期（YYYY-MM-DD，按北京时间），最早的那个是 iteration；没有就 null。
    - 「UI/UX 设计」节点的预估起止（按北京时间取日期），记成 `{"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}`；没填就 null。
    - 「Linked projects」（关联项目字段；各字段的 key 在 Meegle 空间设置 → 字段管理里查，下同）：记成 project `{"id": "项目编号", "name": "项目名"}`；没关联就 null。`ds:` 开头的不取。
 4. **watch_done 为 true 的**：get_node_detail（node_id_list = ["state_1"]）看节点状态，已完成写 true，否则 false。
-4.4 **我担任角色的项目**：跑一次（features 传 {"FindAborted": "true"}，超过 50 条翻页）
+4.4 **我担任角色的项目**（这一步和 4.5 用到的 key 还是尖括号占位、没配置时，跳过 4.4、4.5，结果里不写 projects、my_projects）：跑一次（features 传 {"FindAborted": "true"}，超过 50 条翻页）
    `SELECT `work_item_id`, `name` FROM `<project_key>`.`<项目工作项类型 key>` WHERE array_contains(all_participate_persons(), current_login_user()) LIMIT 50`
    全部编号写进结果的 my_projects（字符串数组）。
-4.5 **项目概况**：第 4.4 步的项目和第 3 步拿到的项目编号合并去重后，每个调一次 get_workitem_brief（work_item_id = 项目编号，fields 传 风险、项目状态、计划上线日、开始日、优先级、关联需求这几个字段的 key），记进结果的 projects：
+4.5 **项目概况**：第 4.4 步的项目和第 3 步拿到的项目编号合并去重后，每个调一次 get_workitem_brief（work_item_id = 项目编号，fields 传 `<项目概况字段 key>`（依次是风险、项目状态、计划上线日、开始日、优先级、关联需求）），记进结果的 projects：
    - name：工作项名称；status：work_item_status 的 name；nodes：work_item_current_node 里每个 `{"name", "since": actual_begin_time}`
    - risk：「Project risk status」的 label；health：「项目状态」的 label，多个用「、」连
    - go_live：「Planned go-live date」、start：「Start date」，都按北京时间取 YYYY-MM-DD

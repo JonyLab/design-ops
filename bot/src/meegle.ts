@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { childEnv, writebackArgs } from "./claude";
-import { BASE } from "./store";
+import { BASE, fillPrompt } from "./store";
 
 const HOME = homedir();
 const CLAUDE = process.env.CLAUDE_BIN ?? join(HOME, ".local/bin/claude");
@@ -32,7 +32,9 @@ export function kickMeegle() {
   }
   let body: string;
   try {
-    body = readFileSync(PROMPT_FILE, "utf8").replace(/^---[\s\S]*?---\s*/, "");
+    const filled = fillPrompt(readFileSync(PROMPT_FILE, "utf8").replace(/^---[\s\S]*?---\s*/, ""));
+    body = filled.text;
+    if (filled.missing.length) console.warn("[meegle] config.env 还没配：", filled.missing.join("、"));
   } catch {
     console.error("[meegle] 找不到回写规则", PROMPT_FILE);
     return;

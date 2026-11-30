@@ -28,6 +28,26 @@ const TRACKER_STORY_URL = process.env.TRACKER_STORY_URL ?? process.env.MEEGLE_ST
 export function meegleUrl(id: string): string | undefined {
   return TRACKER_STORY_URL && /^\d+$/.test(id) ? TRACKER_STORY_URL.replace("{id}", id) : undefined;
 }
+/** 机器人起的 Claude 用的提示词（bot/prompts/）里，这些占位从 config.env 读，不用改仓库里的文件 */
+const PROMPT_VARS: Record<string, string | undefined> = {
+  "<project_key>": process.env.MEEGLE_PROJECT_KEY,
+  "<个人需求的模板 id>": process.env.MEEGLE_PERSONAL_TEMPLATE,
+  "<关联项目字段 key>": process.env.MEEGLE_FIELD_LINKED_PROJECT,
+  "<项目工作项类型 key>": process.env.MEEGLE_PROJECT_TYPE,
+  "<项目概况字段 key>": process.env.MEEGLE_PROJECT_FIELDS
+    ? JSON.stringify(process.env.MEEGLE_PROJECT_FIELDS.split(",").map((x) => x.trim()).filter(Boolean))
+    : undefined,
+};
+/** 把提示词里的占位换成配置值；没配的原样留着（提示词里写了没配时怎么办），并返回缺了哪些 */
+export function fillPrompt(text: string): { text: string; missing: string[] } {
+  const missing: string[] = [];
+  for (const [k, v] of Object.entries(PROMPT_VARS)) {
+    if (!text.includes(k)) continue;
+    if (v) text = text.replaceAll(k, v);
+    else missing.push(k);
+  }
+  return { text, missing };
+}
 /** 项目链接模板，{id} 换成项目编号，例如 https://project.feishu.cn/<空间>/pro/detail/{id}；不填就不显示链接 */
 const TRACKER_PROJECT_URL = process.env.TRACKER_PROJECT_URL ?? "";
 export function meegleProjectUrl(id: string): string | undefined {

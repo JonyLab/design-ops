@@ -56,11 +56,11 @@ prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + �
 | 路径 | 是什么 |
 | --- | --- |
 | `skills/prd-review/` | 通用版预审规则（检查清单、分档、输出模板）。放进你设计系统仓库的 `.claude/skills/` 下用，按团队情况改 |
-| `scheduled-task/` | Claude 定时任务的提示词：`prd-review-shadow`（预审）、`ai-draft-runner`（AI 出稿）、`ds-backlog-weekly`（设计系统待优化周整理） |
+| `scheduled-task/` | Claude 定时任务的提示词：`prd-review-shadow`（预审）、`ai-draft-runner`（AI 出稿）、`ds-backlog-weekly`（设计系统待优化周整理，可选） |
 | `bot/` | 「设计助手」机器人（Slack 或飞书，都用长连接，不需要公网地址）和本机看板，见 `bot/README.md` |
 | `docs/` | `feishu-setup.md`（用飞书当聊天平台）、`adapters.md`（接钉钉、企业微信、Notion、Jira 等） |
 | `templates/` | 产品版文档、技术方案型文档、周报的样例（飞书文档 XML，内容是虚构的）；`ux-principles.md` 是体验原则（复杂留给系统），预审、出稿、快审前体检都读它 |
-| `scripts/` | 部署、备份、PRD 文本快照与比较、画布导出等维护脚本 |
+| `scripts/` | 配置自检（`check-setup.sh`）、部署、备份、PRD 文本快照与比较、画布导出、发布出稿等维护脚本 |
 | `bot/src/design-agent.ts`、`bot/prompts/design-agent.md` | 设计 agent（Tog 答问）：给需求编号和问题，查这条需求的材料、预审报告和设计系统，按三档回答。命令行 `cd bot && bun src/design-agent.ts <编号> "<问题>" [--as 研发]`；考题 `python3 scripts/agent-eval.py`（`evals/design-agent/`） |
 | `evals/prd-review/` | 预审规则的固定考题：改了 prd-review 后跑 `scripts/prd-eval.py run`，和标准答案比分档、分流、P0。附一道虚构的示例题 |
 | `操作说明.md` | 设计师日常怎么用看板和机器人 |
@@ -77,39 +77,63 @@ prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + �
 
 ## 上手
 
-1. **配置**
+**先跑一次自检**，它会逐项告诉你还缺什么、去哪里改（只读，不改任何东西）。下面每做完一步都可以再跑一次：
 
-   ```bash
-   cp config.example.env config.env
-   ```
+```bash
+scripts/check-setup.sh
+```
 
-   填 `CHAT`（slack 或 feishu）、`DESIGNER_EMAIL`、`DESIGN_REPO`、`TRACKER_STORY_URL`。
+### 必需（按顺序做）
 
-2. **聊天机器人**：用飞书的照 [docs/feishu-setup.md](docs/feishu-setup.md) 建应用。用 Slack 的，用 `bot/slack-manifest.json` 在 Slack 后台建 App，开 Socket Mode，把两个 token 存进钥匙串：
+| # | 做什么 | 在哪 | 做完的样子 |
+| --- | --- | --- | --- |
+| 1 | 装好 [Bun](https://bun.sh)、Claude 桌面应用、Claude Code 命令行（`claude`，要登录）、飞书命令行 `lark-cli`（`lark-cli auth login`）；Claude 应用里连上 Meegle（飞书项目）MCP | 本机 | 自检「命令行工具」全绿 |
+| 2 | `cp config.example.env config.env`，填 `CHAT`、`DESIGNER_EMAIL`、`DESIGN_REPO`、`TRACKER_STORY_URL`、`MEEGLE_PROJECT_KEY` | `config.env` | 自检「配置文件」必需项全绿 |
+| 3 | 建聊天机器人：飞书照 [docs/feishu-setup.md](docs/feishu-setup.md)；Slack 用 `bot/slack-manifest.json` 建 App、开 Socket Mode，把凭证存进钥匙串（命令见下） | 飞书 / Slack 后台、钥匙串 | 自检「凭证」全绿 |
+| 4 | 把 `skills/prd-review/` 拷到设计系统仓库的 `.claude/skills/prd-review/`，按团队的设计规范改检查清单 | 设计系统仓库 | 自检「预审规则」绿 |
+| 5 | 在 Claude 应用里新建定时任务 `prd-review-shadow`（预审）和 `ai-draft-runner`（AI 出稿），内容用 `scheduled-task/` 下同名文件；把下表里的占位和 `~/Projects/...` 路径换成你的 | Claude 应用 → 侧边栏「已计划」 | 自检「定时任务」全绿 |
+| 6 | `cd bot && bun install`，然后 `scripts/deploy-bot.sh` 部署机器人（部署前会自动跑类型检查） | 本机 | 自检「机器人和看板」全绿，看板在 <http://localhost:4317> |
 
-   ```bash
-   security add-generic-password -s prd-review-bot-token -a "$USER" -w
-   ```
+Slack 凭证（飞书的见 feishu-setup.md）：
 
-   ```bash
-   security add-generic-password -s prd-review-app-token -a "$USER" -w
-   ```
+```bash
+security add-generic-password -s prd-review-bot-token -a "$USER" -w
+```
 
-3. **预审规则**：把 `skills/prd-review/` 拷到设计系统仓库的 `.claude/skills/prd-review/`，按团队的设计规范改检查清单。
+```bash
+security add-generic-password -s prd-review-app-token -a "$USER" -w
+```
 
-4. **定时任务**：在 Claude 应用里新建两个定时任务，内容分别用 `scheduled-task/` 下的两个文件。先把里面的尖括号占位（`<project_key>`、`<你的飞书 open_id>`、设计系统和 Figma 组件库链接等）和路径换成你自己的。
+定时任务里**要换成你自己的值**的占位（其余尖括号如 `<需求编号>`、`<work_item_id>` 是运行时填的，不要改）：
 
-5. **机器人和看板**
+| 占位 | 在哪个任务 | 去哪查 |
+| --- | --- | --- |
+| `<project_key>`、`<你的 Meegle 空间 project_key>` | prd-review-shadow | Meegle 空间设置（和 config.env 的 `MEEGLE_PROJECT_KEY` 同一个值） |
+| `<你的飞书 open_id>` | prd-review-shadow | `lark-cli contact +get-user`（不带参数就是查自己） |
+| `<业务线 A>`、`<业务线 B>` | prd-review-shadow | 你们团队的业务线名，和 `skills/prd-review/references/systems.md` 对齐 |
+| `<你的设计系统 Artifact 链接>`、`<参照样板画布链接>`、`<Claude Design 里 Design 类型的 type_url>` | ai-draft-runner | Claude Design：设计系统、你做过的一张样板画布、Design 类型的链接 |
+| `<你的 Figma 组件库 fileKey>` | ai-draft-runner | APP 组件库的 Figma 链接里 `/design/` 后面那段 |
 
-   ```bash
-   cd bot && bun install
-   ```
+机器人自己用的提示词（`bot/prompts/`）里的 Meegle 占位**不用改文件**：在 `config.env` 里填 `MEEGLE_*`，机器人读提示词时自动替换。
 
-   ```bash
-   scripts/deploy-bot.sh
-   ```
+定时任务从 `~/Documents/prd-review-shadow` 读写运行数据，机器人第一次启动后建一个链接（自检会提示）：
 
-   看板在 <http://localhost:4317>。日志在 `~/Library/Logs/prd-review-bot.log`。
+```bash
+ln -s "$HOME/Library/Application Support/prd-review-shadow" ~/Documents/prd-review-shadow
+```
+
+### 可选功能（不配不影响主流程）
+
+| 功能 | 要配什么 |
+| --- | --- |
+| 看板「转给其他设计师」时一并改 Meegle 角色 | `MEEGLE_DESIGNER_ROLE` |
+| 看板「项目」页 | `MEEGLE_PROJECT_TYPE`、`MEEGLE_FIELD_LINKED_PROJECT`、`MEEGLE_PROJECT_FIELDS`、`TRACKER_PROJECT_URL` |
+| AI 出稿发布说明页和可操作 demo | `SHARE_BASE_URL`、`SHARE_UPLOAD_URL`（`scripts/share-upload.sh` 按你的分享平台改） |
+| Tog 答问（研发、产品私信 Tog 问设计问题） | Slack 加 `im:history`、`assistant:write` 并订阅 `message.im`（manifest 里已写）；飞书订阅「接收消息」事件；`DS_SKILL_DIR` 指向设计系统规范，让 Tog 能照规范答 |
+| 设计系统待优化周整理 | 定时任务 `ds-backlog-weekly`（`scheduled-task/ds-backlog-weekly.md`）；排进迭代建单要 `MEEGLE_PERSONAL_TEMPLATE` |
+| 台账写飞书多维表格 | 建一张多维表格（字段见 `scheduled-task/prd-review-shadow.md` 第 5.5 步），把 `{"ledger": {"base_token": "…", "table": "…", "url": "…"}}` 写进运行数据 `state.json` 顶层；不用就在 config.env 设 `LEDGER=none` |
+
+自检全绿以后，日常怎么用看 [操作说明.md](操作说明.md)。
 
 ## 运行数据（不在仓库里）
 
@@ -163,4 +187,4 @@ MIT
 
 This is a **reference implementation** extracted from a pipeline in daily use, not a turnkey product. It relies on Claude desktop scheduled tasks and Claude Design. Chat, docs/ledger and the requirement tracker are pluggable layers: an all-Feishu setup (Feishu bot + Feishu Docs/Base + Meegle) and Slack + Feishu Docs work today; see `docs/adapters.md` to add DingTalk, WeCom, Notion, Jira, etc. The most reusable parts are the workflow design and the prompts (`scheduled-task/`, `skills/prd-review/`). Prompts and docs are in Chinese.
 
-Stack: TypeScript, Bun, `@slack/bolt` (Socket Mode) or `@larksuiteoapi/node-sdk` (long connection), macOS launchd and Keychain. See the Chinese sections above for setup. MIT licensed.
+Stack: TypeScript, Bun, `@slack/bolt` (Socket Mode) or `@larksuiteoapi/node-sdk` (long connection), macOS launchd and Keychain. For setup, run `scripts/check-setup.sh`: it checks every required setting, credential, tool and placeholder and tells you what is missing; the Chinese 「上手」 section above has the full checklist. MIT licensed.

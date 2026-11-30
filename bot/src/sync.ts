@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { childEnv, syncArgs } from "./claude";
-import { BASE, stamp } from "./store";
+import { BASE, fillPrompt, stamp } from "./store";
 import type { ProjectInfo } from "./types";
 
 const HOME = homedir();
@@ -41,7 +41,9 @@ export function kickSync(items: SyncItem[], apply: (r: SyncResult) => Promise<vo
   if (!items.length) return "没有需要同步的需求";
   let body: string;
   try {
-    body = readFileSync(PROMPT_FILE, "utf8").replace(/^---[\s\S]*?---\s*/, "");
+    const filled = fillPrompt(readFileSync(PROMPT_FILE, "utf8").replace(/^---[\s\S]*?---\s*/, ""));
+    body = filled.text;
+    if (filled.missing.length) console.warn("[sync] config.env 还没配：", filled.missing.join("、"));
   } catch {
     throw new Error("找不到同步规则");
   }
