@@ -3,6 +3,7 @@
 // 出稿任务写进 draft-jobs/，由 Claude 应用的定时任务 ai-draft-runner 领取执行，结果写回 draft-results/。
 import { chat, list, str, type Block, type Submission } from "./chat";
 import { BOARD_ONLY } from "./chat/name";
+import { AS_ME, readReplyAsMe } from "./asme";
 import { answerTemplateText, parseAnswers } from "./answers";
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -1018,6 +1019,7 @@ async function poll() {
     await flushDesignerDigest(s).catch((err) => console.error("[digest]", err));
   });
   await maybeNudgeReview().catch((err) => console.error("[review-nudge]", err));
+  void checkAsMeReplies();
   kickMeegle();
   kickRunner("定时检查");
 }
@@ -1782,6 +1784,35 @@ async function finishAnswer(s: State, e: ReqEntry, answers: Answer[], other: str
   });
 }
 
+// ---- 用你的 Slack 发的（PM_CHANNEL=slack-as-me）：隔一阵读一次私信，产品回了就先把答复对好，等你核对 ----
+const AS_ME_EVERY = Number(process.env.AS_ME_POLL_MIN ?? 20) * 60_000;
+let asMeBusy = false;
+/** 读一条请求的私信回复并存下（读私信要起一次 Claude，不占着状态锁） */
+async function readAsMe(e: ReqEntry): Promise<ReqEntry["as_me_reply"]> {
+  const r = await readReplyAsMe(e.pm_msg!, e.req.questions);
+  const reply = { replied: !!r.replied, at: r.at, answers: r.answers ?? [], checked_at: new Date().toISOString() };
+  await withState(async (s) => {
+    const x = s.requests[e.req.id];
+    if (!x || x.status !== "sent_to_pm") return;
+    x.as_me_reply = reply;
+    await refreshDesignerView(s, x);
+  });
+  return reply;
+}
+async function checkAsMeReplies() {
+  if (!AS_ME || asMeBusy) return;
+  asMeBusy = true;
+  try {
+    const due = Object.values(loadState().requests).filter(
+      (e) => e.status === "sent_to_pm" && e.pm_msg && !e.pm_msg.channel.includes("@") && Date.now() - Date.parse(e.as_me_reply?.checked_at ?? "1970") > AS_ME_EVERY,
+    );
+    // 一次只读一条，慢慢来，不集中占用量
+    if (due[0]) await readAsMe(due[0]).catch((err) => console.error("[as-me] 读私信失败", err));
+  } finally {
+    asMeBusy = false;
+  }
+}
+
 // ---- 只用看板（CHAT=none）：产品回你以后，在看板上把答复贴进来 ----
 /** 这条需求正在等产品答复的那一组问题（最新发的） */
 function waitingRequest(s: State, wid: string): ReqEntry | undefined {
@@ -1803,8 +1834,9 @@ async function recordAnswerFromBoard(wid: string, text: string): Promise<string>
 
 /** 发给产品后到期还没回：有建议答案的按建议处理，产品之后随时能改 */
 async function applyDueDefaults(s: State) {
-  // 只用看板时产品收到的是你手动转的文字，不知道「到期按建议处理」这条规矩，不自动处理
-  if (BOARD_ONLY) return;
+  // 只用看板、你手动转的文字：产品不知道「到期按建议处理」这条规矩，不自动处理。
+  // 用你的 Slack 发（AS_ME）的消息里写了这条，照常处理
+  if (BOARD_ONLY && !AS_ME) return;
   const today = bjDate();
   for (const e of Object.values(s.requests)) {
     if (e.status !== "sent_to_pm" || !e.due || today <= e.due || !e.pm_msg) continue;
@@ -1926,7 +1958,11 @@ startBoard({
   answerTemplate: async (wid) => {
     const e = waitingRequest(loadState(), wid);
     if (!e) throw new Error("这条需求现在没有在等产品答复的问题");
-    return { to: e.req.pm_name, text: answerTemplateText(e) };
+    // 用你的 Slack 发的：5 分钟内没读过就先读一次私信，把读到的答复填进模板
+    let read = e.as_me_reply;
+    if (AS_ME && e.pm_msg && !e.pm_msg.channel.includes("@") && Date.now() - Date.parse(read?.checked_at ?? "1970") > 5 * 60_000)
+      read = await readAsMe(e).catch((err) => (console.error("[as-me]", err), read));
+    return { to: e.req.pm_name, text: answerTemplateText(e, read?.answers), fromChat: !!read?.answers?.length };
   },
   nudgePreview: async (wid) => {
     const t = await nudgeTarget(loadState(), wid);

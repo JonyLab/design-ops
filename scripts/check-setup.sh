@@ -91,7 +91,15 @@ key() { # 名称 用途
 }
 b0=$bad
 case ${CHAT:-slack} in
-  none) ok "只用看板（CHAT=none），不需要机器人凭证；发给产品的话在看板上复制后自己发" ;;
+  none)
+    if [[ ${PM_CHANNEL:-} == slack-as-me ]]; then
+      name=${SLACK_MCP_NAME:-plugin:engineering:slack}
+      line=$("$CLAUDE" mcp list 2>/dev/null | grep -F "$name:")
+      if [[ $line == *Connected* ]]; then ok "只用看板，发给产品用你的 Slack（Claude 里的 $name 已连上）"
+      else
+        miss "PM_CHANNEL=slack-as-me，但 Claude 里的 Slack 连接器 $name 没连上" "跑 claude mcp list 看名字和状态：名字不同就在 config.env 写 SLACK_MCP_NAME=它的名字；没连就在 claude 里 /mcp 登录 Slack"
+      fi
+    else ok "只用看板（CHAT=none），不需要机器人凭证；发给产品的话在看板上复制后自己发"; fi ;;
   feishu|lark)
     key prd-review-feishu-app-id "飞书应用 App ID"; key prd-review-feishu-app-secret "飞书应用 App Secret"
     (( bad > b0 )) && print "      → 在开发者后台「凭证与基础信息」里找：https://open.feishu.cn/app （Lark：https://open.larksuite.com/app）；步骤见 $ROOT/docs/feishu-setup.md" ;;

@@ -2,9 +2,12 @@
 import type { Answer, ReqEntry } from "./types";
 
 /** 记答复的模板：每段一个问题，「答：」后面填 */
-export function answerTemplateText(e: ReqEntry): string {
+export function answerTemplateText(e: ReqEntry, prefill: { short: string; answer: string }[] = []): string {
   return e.req.questions
-    .map((q, i) => [`【${q.short}】${q.question}`, ...(q.options?.length ? [`选项：${q.options.join(" / ")}`] : []), `答：${e.answers?.[i]?.choice ?? e.answers?.[i]?.note ?? ""}`].join("\n"))
+    .map((q, i) => {
+      const got = prefill.find((p) => p.short === q.short)?.answer ?? e.answers?.[i]?.choice ?? e.answers?.[i]?.note ?? "";
+      return [`【${q.short}】${q.question}`, ...(q.options?.length ? [`选项：${q.options.join(" / ")}`] : []), `答：${got}`].join("\n");
+    })
     .join("\n\n");
 }
 /** 把贴进来的答复对回每个问题：按【标题】找段落，取「答：」后面的字；正好是某个选项就记成选择 */

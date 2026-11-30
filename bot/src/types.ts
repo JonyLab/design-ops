@@ -69,6 +69,8 @@ export type MsgRef = { channel: string; ts: string };
 
 export type ReqStatus = "awaiting_designer" | "sent_to_pm" | "declined" | "answered" | "superseded";
 export type ReqEntry = {
+  /** 用你的 Slack 发的（PM_CHANNEL=slack-as-me）：AI 从私信里读到的产品答复，你核对后才记 */
+  as_me_reply?: { replied: boolean; at?: string; answers?: { short: string; answer: string }[]; checked_at: string };
   req: Request;
   status: ReqStatus;
   /** legacy：旧版单独的「待你确认」消息；review：随预审结果消息；followup：设计在答复后追问 */
