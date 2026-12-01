@@ -7,20 +7,26 @@
     python3 scripts/install-tasks.py --back    反过来：把应用里的任务拷回模板，你的配置值换回占位
                                                （scripts/backup-task.sh 用它，改了任务想提交时跑）
 
+按 config.env 的 TRACKER 自动选择 prd-review-shadow 模板：
+- meegle（默认）/ none → scheduled-task/prd-review-shadow.md
+- github               → scheduled-task/adapters/prd-review-github.md
+- linear               → scheduled-task/adapters/prd-review-linear.md
+- local-md             → scheduled-task/adapters/prd-review-local-md.md
+
 模板里的占位和路径换成什么，看下面的 PLACEHOLDERS / PATHS；新加占位就在这里加一行，再在 config.example.env 加说明。
 """
 import datetime as dt
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "scheduled-task"
-APP = Path.home() / ".claude" / "scheduled-tasks"
-OUT = ROOT / "build" / "tasks"
+APP = Path(os.environ.get("TASKS_DIR", str(Path.home() / ".claude" / "scheduled-tasks"))).expanduser()
+OUT = Path(os.environ.get("OUT_DIR", str(ROOT / "build" / "tasks"))).expanduser()
 TASKS = ["prd-review-shadow", "ai-draft-runner", "ds-backlog-weekly"]
+LIGHTWEIGHT_TRACKERS = {"github", "linear", "local-md"}
 # 不填也能跑的（占位原样留着，任务里写了没有时怎么办）
 OPTIONAL = {"BUSINESS_LINES", "DESIGN_SAMPLE_CANVAS_URL", "FIGMA_LIBRARY_FILEKEY"}
 
@@ -33,6 +39,12 @@ PLACEHOLDERS = [
     ("<参照样板画布链接>", "DESIGN_SAMPLE_CANVAS_URL"),
     ("<Claude Design 里 Design 类型的 type_url>", "DESIGN_TYPE_URL"),
     ("<你的 Figma 组件库 fileKey>", "FIGMA_LIBRARY_FILEKEY"),
+    ("<github-repo>", "GITHUB_REPO"),
+    ("<github-design-label>", "GITHUB_DESIGN_LABEL"),
+    ("<linear-team>", "LINEAR_TEAM"),
+    ("<linear-design-label>", "LINEAR_DESIGN_LABEL"),
+    ("<tracker-story-url>", "TRACKER_STORY_URL"),
+    ("<prd-dir>", "PRD_DIR"),
 ]
 # 模板里写的示例路径 → 本机实际路径（长的在前，先换子目录）
 PATHS = [
@@ -40,16 +52,35 @@ PATHS = [
     ("~/Projects/design-system", "DESIGN_REPO"),
     ("~/Projects/design-ops", "@ROOT"),
 ]
+EXTRA_KEYS = {"TRACKER", "DOCS", "LEDGER"}
+
+
+def template_for(task: str, tracker: str) -> Path:
+    if task == "prd-review-shadow" and tracker in LIGHTWEIGHT_TRACKERS:
+        return TEMPLATES / "adapters" / f"prd-review-{tracker}.md"
+    return TEMPLATES / f"{task}.md"
 
 
 def load_config() -> dict:
-    cfg = ROOT / "config.env"
+    cfg = Path(os.environ.get("CONFIG_FILE", str(ROOT / "config.env"))).expanduser()
     if not cfg.exists():
         sys.exit("还没有 config.env：先 cp config.example.env config.env 并填好")
     # 交给 shell 解析，$HOME 这类写法和机器人读到的一样
     out = subprocess.run(["/bin/zsh", "-c", f'set -a; source "{cfg}"; env -0'], capture_output=True, check=True).stdout
     env = dict(x.split("=", 1) for x in out.decode().split("\0") if "=" in x)
-    return {k: v for k, v in env.items() if k in {v for _, v in PLACEHOLDERS} | {v for _, v in PATHS} and v.strip()}
+    want = {v for _, v in PLACEHOLDERS} | {v for _, v in PATHS} | EXTRA_KEYS
+    res = {k: v for k, v in env.items() if k in want and v.strip()}
+    tracker = res.get("TRACKER", "meegle").lower()
+    res["TRACKER"] = tracker
+    if tracker == "github":
+        res.setdefault("GITHUB_DESIGN_LABEL", "design-review")
+        if res.get("GITHUB_REPO") and not res.get("TRACKER_STORY_URL"):
+            res["TRACKER_STORY_URL"] = f"https://github.com/{res['GITHUB_REPO']}/issues/{{id}}"
+    elif tracker == "linear":
+        res.setdefault("LINEAR_DESIGN_LABEL", "Design Review")
+    if res.get("PRD_DIR"):
+        res["PRD_DIR"] = tilde(os.path.expanduser(res["PRD_DIR"]))
+    return res
 
 
 def tilde(p: str) -> str:
@@ -69,12 +100,16 @@ def path_values(cfg: dict) -> list:
 
 def render(text: str, cfg: dict):
     filled, missing = [], []
+    tracker = cfg.get("TRACKER", "meegle")
     for ph, key in PLACEHOLDERS:
         if ph not in text:
             continue
         if cfg.get(key):
             text = text.replace(ph, cfg[key])
             filled.append(key)
+        elif key == "PRD_DIR" and tracker in {"github", "linear"}:
+            # github / linear 模式下 PRD_DIR 可选：未配置时留空，任务会直接读 Issue 正文
+            text = text.replace(ph, "")
         else:
             missing.append(key)
     for sample, real in path_values(cfg):
@@ -100,11 +135,13 @@ def main():
     if mode not in ("", "--write", "--back"):
         sys.exit(__doc__)
     cfg = load_config()
+    tracker = cfg.get("TRACKER", "meegle")
+    lightweight = tracker in LIGHTWEIGHT_TRACKERS
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     bad = 0
     for t in TASKS:
         live = APP / t / "SKILL.md"
-        tpl = TEMPLATES / f"{t}.md"
+        tpl = template_for(t, tracker)
         if mode == "--back":
             if not live.exists():
                 print(f"· {t}：应用里没有这个任务，跳过")
@@ -112,20 +149,26 @@ def main():
             new = unrender(live.read_text(), cfg)
             changed = new != tpl.read_text()
             tpl.write_text(new)
-            print(f"{'✓' if changed else '·'} {t}：{'已拷回模板' if changed else '和模板一样'}")
+            print(f"{'✓' if changed else '·'} {t}（{tpl.relative_to(ROOT)}）：{'已拷回模板' if changed else '和模板一样'}")
             continue
         text, filled, missing = render(tpl.read_text(), cfg)
         where = f"应用里的任务 {live}" if live.exists() else f"还没建（生成到 {OUT / (t + '.md')}，建任务时粘贴）"
         need = [k for k in missing if k not in OPTIONAL]
-        print(f"{'✗' if need else '✓'} {t} → {where}")
+        # 轻量模式只跑 PRD 预审时，Claude Design 的 ai-draft-runner 可选，不阻断生成
+        optional_task = lightweight and t == "ai-draft-runner" and bool(need)
+        src_hint = f"（模板 {tpl.relative_to(ROOT)}）" if tpl.parent.name == "adapters" else ""
+        icon = "·" if optional_task else ("✗" if need else "✓")
+        print(f"{icon} {t}{src_hint} → {where}")
         if filled:
             print(f"    填好：{'、'.join(filled)}")
-        if need:
+        if optional_task:
+            print(f"    可选（暂不跑 AI 出稿可忽略）：还缺 {'、'.join(need)}")
+        elif need:
             bad += 1
             print(f"    还缺：{'、'.join(need)}（在 config.env 里填）")
         if len(missing) > len(need):
             print(f"    可选没填：{'、'.join(k for k in missing if k in OPTIONAL)}")
-        if mode != "--write":
+        if mode != "--write" or optional_task:
             continue
         if live.exists():
             if live.read_text() == text:

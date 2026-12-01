@@ -768,8 +768,9 @@ async function leaveDel(id: string): Promise<string> {
   });
 }
 
-/** 需求在 Meegle 上的编号：数字编号就是它；手工加的需求看 state.json 里的 meegle_id */
+/** 需求在 Meegle 上的编号：仅 TRACKER=meegle 时有效；数字编号就是它，手工加的需求看 state.json 里的 meegle_id */
 function meegleIdOf(wid: string): string | undefined {
+  if (TRACKER !== "meegle") return undefined;
   if (/^\d+$/.test(wid)) return wid;
   const m = (readShadow()?.items[wid] as Record<string, any> | undefined)?.meegle_id;
   return typeof m === "string" && /^\d+$/.test(m) ? m : undefined;
@@ -1311,9 +1312,10 @@ async function pollReviewDone(s: State) {
     }
   }
 }
-/** 看板顶栏「刷新」：先马上轮询一次（出稿、答复、Meegle 回写结果），再在后台只读拉一遍 Meegle */
+/** 看板顶栏「刷新」：先马上轮询一次（出稿、答复、回写结果）；TRACKER=meegle 时再在后台只读拉一遍 Meegle */
 async function refreshAll(): Promise<string> {
   await poll().catch((err) => console.error("[refresh] 轮询失败", err));
+  if (TRACKER !== "meegle") return `已刷新本机队列（当前 TRACKER=${TRACKER}，不连 Meegle）`;
   const shadow = readShadow();
   const items = Object.entries(shadow?.items ?? {})
     .map(([wid, v]) => {

@@ -6,3 +6,5 @@ evals/prd-review/runs/
 evals/design-agent/runs/
 evals/design-agent/review/
 build/
+__pycache__/
+*.pyc

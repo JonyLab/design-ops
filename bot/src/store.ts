@@ -21,12 +21,40 @@ export const EVENTS = join(BASE, "events.jsonl");
 export const DESIGN_REPO = process.env.DESIGN_REPO ?? join(homedir(), "Projects/design-system");
 /** 出稿 worktree 放在设计系统仓库旁边，不放 /tmp（会被清掉） */
 export const DRAFT_ROOT = process.env.DRAFT_ROOT ?? dirname(DESIGN_REPO);
-/** 需求从哪来：meegle（默认，飞书项目）或 none（只靠手动加需求；往后排时不回写排期） */
+/** 需求从哪来：meegle（默认，飞书项目）、github、linear、local-md 或 none */
 export const TRACKER = (process.env.TRACKER ?? "meegle").toLowerCase();
-/** 需求链接模板，{id} 换成需求编号，例如 https://project.feishu.cn/<空间>/story/detail/{id} */
-const TRACKER_STORY_URL = process.env.TRACKER_STORY_URL ?? process.env.MEEGLE_STORY_URL ?? "";
+/** 需求平台在看板上的标签名 */
+export function trackerLabel(tracker = TRACKER): string {
+  switch (tracker) {
+    case "github":
+      return "GitHub";
+    case "linear":
+      return "Linear";
+    case "meegle":
+      return "Meegle";
+    default:
+      return "需求";
+  }
+}
+/** 需求链接模板，{id} 换成需求编号；TRACKER=github 且设了 GITHUB_REPO 时自动推导 */
+const GITHUB_REPO = (process.env.GITHUB_REPO ?? "").trim();
+const TRACKER_STORY_URL =
+  process.env.TRACKER_STORY_URL ??
+  process.env.MEEGLE_STORY_URL ??
+  (TRACKER === "github" && GITHUB_REPO ? `https://github.com/${GITHUB_REPO}/issues/{id}` : "");
+/** 按当前需求来源校验编号并拼出外链（测试数据 test- 不拼链接） */
+export function trackerUrl(id: string, tracker = TRACKER, tpl = TRACKER_STORY_URL): string | undefined {
+  if (!tpl || !id || id.startsWith("test-")) return undefined;
+  if (tracker === "meegle") return /^\d+$/.test(id) ? tpl.replace("{id}", id) : undefined;
+  if (tracker === "github") {
+    const m = id.match(/^(?:gh-)?(\d+)$/i);
+    return m ? tpl.replace("{id}", m[1]) : undefined;
+  }
+  if (tracker === "linear") return /^[A-Za-z][A-Za-z0-9]*-\d+$/.test(id) ? tpl.replace("{id}", id) : undefined;
+  return /^[A-Za-z0-9._-]+$/.test(id) ? tpl.replace("{id}", id) : undefined;
+}
 export function meegleUrl(id: string): string | undefined {
-  return TRACKER_STORY_URL && /^\d+$/.test(id) ? TRACKER_STORY_URL.replace("{id}", id) : undefined;
+  return trackerUrl(id);
 }
 /** 机器人起的 Claude 用的提示词（bot/prompts/）里，这些占位从 config.env 读，不用改仓库里的文件 */
 const PROMPT_VARS: Record<string, string | undefined> = {
