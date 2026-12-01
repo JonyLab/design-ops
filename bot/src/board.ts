@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { BOARD_ONLY, CHAT_NAME, PM_AS_ME } from "./chat/name";
-import { BASE, REPLIES, isTest, loadState, meegleProjectUrl, meegleUrl, readShadow } from "./store";
+import { BASE, REPLIES, TRACKER, isTest, loadState, meegleProjectUrl, meegleUrl, readShadow, trackerLabel } from "./store";
 import { KIND_LABEL } from "./corrections";
 import { computeAccuracy, computeAttention, computeMetrics, computeTargets, type Status, type Tile } from "./metrics";
 import { computeDelegation, DECISION_LABEL, READY_N, READY_RATE } from "./decisions";
@@ -543,10 +543,10 @@ export function handoffPlan(wid: string) {
     answered.length ? `• 产品已经答复：${answered.join("；")}` : "",
     c.mySched ? `• 我排的设计期：${md(c.mySched.start)}～${md(c.mySched.end)}` : "",
     c.attach?.url ? `• AI 出的稿子：${c.attach.url}` : "",
-    ["预审详情", "产品版", "PRD", "Meegle"].map((l) => (link(l) ? `${l}：${link(l)}` : "")).filter(Boolean).map((x) => `• ${x}`).join("\n"),
+    ["预审详情", "产品版", "PRD", trackerLabel()].map((l) => (link(l) ? `${l}：${link(l)}` : "")).filter(Boolean).map((x) => `• ${x}`).join("\n"),
     "有不清楚的随时找我～",
   ].filter(Boolean);
-  return { name: c.name, text: lines.join("\n"), designers: st.designers ?? [], meegleOk: !!(/^\d+$/.test(wid) || c.meegleId) };
+  return { name: c.name, text: lines.join("\n"), designers: st.designers ?? [], meegleOk: TRACKER === "meegle" && !!(/^\d+$/.test(wid) || c.meegleId) };
 }
 
 /** 「发给产品研发看」弹框的默认值：收件人默认这条的产品，消息带分享页和链接 */
@@ -565,7 +565,7 @@ export function reviewSharePlan(jobId: string) {
     `Hi，「${c.name}」的设计稿出好了，想约个时间一起过一下：`,
     c.attach?.url ? `• 分享页：${c.attach.url}${c.attach.pages ? `（${c.attach.pages} 页）` : ""}` : "",
     c.desc ? `• 重点看：${c.desc}` : "",
-    ["PRD", "Meegle"].map((l) => (link(l) ? `• ${l}：${link(l)}` : "")).filter(Boolean).join("\n"),
+    ["PRD", trackerLabel()].map((l) => (link(l) ? `• ${l}：${link(l)}` : "")).filter(Boolean).join("\n"),
     "有意见可以直接回我，或者约个时间一起过～",
   ].filter(Boolean);
   const to = pmEmail ? [{ name: c.pm ?? pmEmail.split("@")[0], email: pmEmail, title: "产品" }] : [];
@@ -743,8 +743,8 @@ function buildCards(): { cards: Card[]; weekly?: string; ledger?: string } {
     add("预审详情", r?.links.report_doc ?? it.report_doc_url);
     add("产品版", r?.links.pm_doc ?? it.pm_doc_url);
     add("PRD", r?.links.prd ?? it.prd_url);
-    const mid = /^\d+$/.test(id) ? id : typeof it.meegle_id === "string" ? it.meegle_id : undefined;
-    add("Meegle", r?.links.meegle ?? (mid ? meegleUrl(mid) : undefined));
+    const tid = meegleUrl(id) ? id : typeof it.meegle_id === "string" ? it.meegle_id : undefined;
+    add(trackerLabel(), r?.links.meegle ?? (tid ? meegleUrl(tid) : undefined));
 
     const c: Card = {
       id,

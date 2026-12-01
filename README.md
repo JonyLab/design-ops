@@ -4,7 +4,7 @@
 
 [English summary below](#english)
 
-> 这是从一套真实在用的流水线里抽出来的**参考实现**，不是装上就能用的产品。它依赖 Claude 应用的定时任务和 Claude Design；聊天、文档台账、需求来源这三层做成了可替换的，现在支持 **全飞书**（飞书机器人 + 飞书文档 / 多维表格 + Meegle）和 **Slack + 飞书文档** 两种组合，别的工具照 `docs/adapters.md` 接。
+> 这是从一套真实在用的流水线里抽出来的**参考实现**，不是装上就能用的产品。它依赖 Claude 应用的定时任务和 Claude Design；聊天、文档台账、需求来源这三层做成了可替换的，现在开箱支持 **全飞书**（飞书机器人 + 飞书文档 / 多维表格 + Meegle）、**Slack + 飞书文档**，以及**零飞书 / 零 Meegle 轻量模式**（GitHub Issues `gh` / Linear / 本机 Markdown PRD），别的工具照 [docs/adapters.md](docs/adapters.md) 接。
 
 ## 它解决什么问题
 
@@ -56,11 +56,12 @@ prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + �
 | 路径 | 是什么 |
 | --- | --- |
 | `skills/prd-review/` | 通用版预审规则（检查清单、分档、输出模板）。放进你设计系统仓库的 `.claude/skills/` 下用，按团队情况改 |
-| `scheduled-task/` | Claude 定时任务的提示词：`prd-review-shadow`（预审）、`ai-draft-runner`（AI 出稿）、`ds-backlog-weekly`（设计系统待优化周整理，可选） |
+| `scheduled-task/` | Claude 定时任务的提示词：`prd-review-shadow`（预审，[adapters/](scheduled-task/adapters/) 下带 GitHub Issues / Linear / 本地 Markdown 轻量版模板）、`ai-draft-runner`（AI 出稿）、`ds-backlog-weekly`（设计系统待优化周整理，可选） |
 | `bot/` | 「设计助手」机器人（Slack 或飞书，都用长连接，不需要公网地址）和本机看板，见 `bot/README.md` |
-| `docs/` | `feishu-setup.md`（用飞书当聊天平台）、`adapters.md`（接钉钉、企业微信、Notion、Jira 等） |
-| `templates/` | 产品版文档、技术方案型文档、周报的样例（飞书文档 XML，内容是虚构的）；`ux-principles.md` 是体验原则（复杂留给系统），预审、出稿、快审前体检都读它 |
-| `scripts/` | 配置自检（`check-setup.sh`）、部署、备份、PRD 文本快照与比较、画布导出、发布出稿等维护脚本 |
+| `docs/` | [feishu-setup.md](docs/feishu-setup.md)（用飞书当聊天平台）、[adapters.md](docs/adapters.md)（GitHub Issues / Linear / 本地 Markdown 5 分钟试跑，以及接钉钉、企业微信、Notion、Jira 等） |
+| `examples/prds/` | 虚构的本地 Markdown PRD 样例（[member-points-prd.md](examples/prds/member-points-prd.md)），不连飞书 / Meegle 也能几分钟试跑整套发现、快照和预审 |
+| `templates/` | 产品版文档（飞书 XML 及轻量 Markdown 版 [pm-doc-example.md](templates/pm-doc-example.md)）、技术方案型文档、周报样例；`ux-principles.md` 是体验原则（复杂留给系统），预审、出稿、快审前体检都读它 |
+| `scripts/` | 配置自检（`check-setup.sh`）、定时任务安装（`install-tasks.py`）、轻量需求发现（`tracker-discover.py`）、部署、备份、PRD 文本快照与比较（`prd_text.py`，支持飞书 / GitHub / 本地 Markdown）、画布导出、发布出稿等维护脚本 |
 | `bot/src/design-agent.ts`、`bot/prompts/design-agent.md` | 设计 agent（Tog 答问）：给需求编号和问题，查这条需求的材料、预审报告和设计系统，按三档回答。命令行 `cd bot && bun src/design-agent.ts <编号> "<问题>" [--as 研发]`；考题 `python3 scripts/agent-eval.py`（`evals/design-agent/`） |
 | `evals/prd-review/` | 预审规则的固定考题：改了 prd-review 后跑 `scripts/prd-eval.py run`，和标准答案比分档、分流、P0。附一道虚构的示例题 |
 | `操作说明.md` | 设计师日常怎么用看板和机器人 |
@@ -70,9 +71,10 @@ prd-review 预审 ──▶ 报告 ──▶ 飞书「预审详情」文档 + �
 - macOS（机器人用 launchd 常驻，凭证放钥匙串）
 - [Bun](https://bun.sh)
 - Claude 桌面应用：定时任务、Claude Design（出稿用）
-- 聊天平台二选一：Slack 工作区（能装自建 App），或飞书 / Lark（能建企业自建应用）
-- 飞书 + 飞书命令行工具 `lark-cli`：读 PRD、写文档和多维表格
-- Meegle（飞书项目）MCP：找候选需求、读排期。换成别的项目管理工具要改预审任务的第 1 步
+- 聊天平台二选一：Slack 工作区（能装自建 App），或飞书 / Lark（能建企业自建应用）；也可以设 `CHAT=none` 只用本机看板
+- 需求与文档（二选一）：
+  - **飞书 + Meegle 完整版**：`lark-cli`（读 PRD、写文档和多维表格）+ Meegle MCP
+  - **轻量开源版（零飞书、零 Meegle）**：GitHub Issues（只需本机 `gh` 命令行，零额外 MCP）、Linear MCP，或直接用本机 Markdown PRD 目录（`TRACKER=local-md`、`DOCS=local-md`、`LEDGER=none`）
 - 一个放设计系统的代码仓库（预审要读它的组件登记表，出稿要用它的组件）
 
 ## 上手
@@ -142,6 +144,18 @@ ln -s "$HOME/Library/Application Support/prd-review-shadow" ~/Documents/prd-revi
 
 以后想用机器人，把 `CHAT` 改成 `slack` 或 `feishu`、补上第 3 步再部署，数据和流程都不变。
 
+### 不用飞书 / Meegle（GitHub Issues / Linear / 本地 Markdown 试跑）
+
+团队不用飞书和 Meegle 时，直接在 `config.env` 切到轻量模式，自检 `scripts/check-setup.sh` 和定时任务生成器 `python3 scripts/install-tasks.py --write` 会自动跳过 `lark-cli`、飞书 `open_id` 和 Meegle 检查，改查你选的轻量前置条件：
+
+| 组合 | `config.env` 关键项 | 对应模板与说明 |
+| --- | --- | --- |
+| **本地 Markdown 试跑**（零外部账号） | `CHAT=none`、`TRACKER=local-md`、`DOCS=local-md`、`LEDGER=none`、`PRD_DIR=$PWD/examples/prds` | [prd-review-local-md.md](scheduled-task/adapters/prd-review-local-md.md)、样例 [member-points-prd.md](examples/prds/member-points-prd.md) |
+| **GitHub Issues + Markdown PRD**（零额外 MCP，只用 `gh`） | `TRACKER=github`、`DOCS=local-md`、`LEDGER=none`、`GITHUB_REPO=owner/repo`、`GITHUB_DESIGN_LABEL=design-review` | [prd-review-github.md](scheduled-task/adapters/prd-review-github.md)（只读查 Issue，绝不自动评论） |
+| **Linear + Markdown PRD** | `TRACKER=linear`、`DOCS=local-md`、`LEDGER=none`、`LINEAR_TEAM=ENG`、`TRACKER_STORY_URL=https://linear.app/<ws>/issue/{id}` | [prd-review-linear.md](scheduled-task/adapters/prd-review-linear.md)（只读查 Linear MCP） |
+
+完整 5 分钟本地试跑步骤（发现 → 快照 → 预审 → 生成产品版 Markdown 草稿 [pm-doc-example.md](templates/pm-doc-example.md)）见 [docs/adapters.md](docs/adapters.md)。所有轻量模式同样遵守硬约束：**发给产品或贴到 Issue 评论前，必须经设计师预览、删改和确认**。
+
 ### 可选功能（不配不影响主流程）
 
 | 功能 | 要配什么 |
@@ -205,6 +219,6 @@ MIT
 4. **Drafts designs with AI**: the designer picks pages, Claude builds interactive mockups with the team's real design-system components, and sends screenshots back for a quick approve-or-redo.
 5. **Local dashboard** showing who is waiting on whom, with a one-click redact mode for demos.
 
-This is a **reference implementation** extracted from a pipeline in daily use, not a turnkey product. It relies on Claude desktop scheduled tasks and Claude Design. Chat, docs/ledger and the requirement tracker are pluggable layers: an all-Feishu setup (Feishu bot + Feishu Docs/Base + Meegle) and Slack + Feishu Docs work today; see `docs/adapters.md` to add DingTalk, WeCom, Notion, Jira, etc. The most reusable parts are the workflow design and the prompts (`scheduled-task/`, `skills/prd-review/`). Prompts and docs are in Chinese.
+This is a **reference implementation** extracted from a pipeline in daily use, not a turnkey product. It relies on Claude desktop scheduled tasks and Claude Design. Chat, docs/ledger and the requirement tracker are pluggable layers: an all-Feishu setup (Feishu bot + Feishu Docs/Base + Meegle), Slack + Feishu Docs, and **lightweight non-Feishu/Meegle adapters** (GitHub Issues via `gh` CLI, Linear MCP, or local Markdown PRDs with `TRACKER=github|linear|local-md`, `DOCS=local-md`, `LEDGER=none`, `CHAT=none`) work out of the box; see [docs/adapters.md](docs/adapters.md) for the 5-minute local dry-run with [examples/prds/member-points-prd.md](examples/prds/member-points-prd.md) or to add DingTalk, WeCom, Notion, Jira, etc. The most reusable parts are the workflow design and the prompts (`scheduled-task/`, `skills/prd-review/`). Prompts and docs are in Chinese.
 
 Stack: TypeScript, Bun, `@slack/bolt` (Socket Mode) or `@larksuiteoapi/node-sdk` (long connection), macOS launchd and Keychain. For setup, run `scripts/check-setup.sh`: it checks every required setting, credential, tool and placeholder and tells you what is missing; the Chinese 「上手」 section above has the full checklist. MIT licensed.
